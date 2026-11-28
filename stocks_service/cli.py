@@ -133,6 +133,26 @@ def cmd_tick(_args) -> int:
     return 0 if job["status"] == "completed" else 1
 
 
+def cmd_score_replay(args) -> int:
+    """Warm start: log point-in-time strategy decisions for past sessions (never the holdout) and
+    resolve their 1/3/6-month rewards."""
+    from . import scoring
+    db, _ = _db()
+    import datetime as _dt
+    out = scoring.replay(db, start=_dt.date.fromisoformat(args.start),
+                         end=_dt.date.fromisoformat(args.end) if args.end else None, now=_now(),
+                         symbols=args.symbols or None)
+    _print(out)
+    return 0
+
+
+def cmd_score_ledger(args) -> int:
+    from . import scoring
+    db, _ = _db()
+    _print(scoring.ledger(db, str(args.horizon), source=args.source))
+    return 0
+
+
 def cmd_reconcile(args) -> int:
     cache_dir = Path(args.cache_dir) if args.cache_dir else None
     sqlite = Path(args.sqlite) if args.sqlite else None
@@ -191,6 +211,15 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--pause", type=float, default=0.2)
     up.set_defaults(fn=cmd_update)
     sub.add_parser("tick", help="scheduled tick: incremental daily ingest + outlook refresh").set_defaults(fn=cmd_tick)
+    sr = sub.add_parser("score-replay", help="score past sessions' strategy decisions (before the holdout)")
+    sr.add_argument("--start", required=True, help="first session, YYYY-MM-DD")
+    sr.add_argument("--end", help="last session (default and maximum: the day before the holdout)")
+    sr.add_argument("--symbols", nargs="*")
+    sr.set_defaults(fn=cmd_score_replay)
+    sl = sub.add_parser("score-ledger", help="accumulated reward per recommender")
+    sl.add_argument("--horizon", type=int, choices=[21, 63, 126], required=True)
+    sl.add_argument("--source", choices=["live", "replay"])
+    sl.set_defaults(fn=cmd_score_ledger)
     r = sub.add_parser("reconcile-legacy")
     r.add_argument("--cache-dir", default=str(REPO / "cache"))
     r.add_argument("--sqlite", default=str(REPO / "data" / "timeseries.db"))

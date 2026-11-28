@@ -132,6 +132,14 @@ INDEXES: dict[str, list[IndexModel]] = {
     "passkey_used_challenges": [   # passkey challenges already verified once (replay protection)
         IndexModel([("expires_at", ASCENDING)], name="ttl_expires_at", expireAfterSeconds=0),
     ],
+    "decision_log": [   # one logged recommendation context per (session, symbol); rewards joined later
+        IndexModel([("asof", ASCENDING), ("symbol", ASCENDING)], name="asof_symbol", unique=True),
+        IndexModel([("source", ASCENDING), ("asof", ASCENDING)], name="source_asof"),
+        IndexModel([("pending", ASCENDING), ("asof", ASCENDING)], name="pending_asof"),
+    ],
+    "paper_rewards": [
+        IndexModel([("recommender", ASCENDING), ("asof", ASCENDING)], name="recommender_asof"),
+    ],
     "job_locks": [
         IndexModel([("expires_at", ASCENDING)], name="ttl_expires_at", expireAfterSeconds=0),
     ],

@@ -981,3 +981,27 @@ def tuning_results(db: Database = Depends(get_db)):
     from ..research.protocol import _finite
     return [_finite({k: v for k, v in d.items() if k != "_id"})
             for d in db.param_sets.find().sort("created_at", -1).limit(20)]
+
+
+# --- recommendation scoring ---------------------------------------------------
+
+@router.get("/scores/ledger")
+def score_ledger(horizon: Literal[21, 63, 126] = Query(...), source: Literal["live", "replay"] | None = None,
+                 db: Database = Depends(get_db)):
+    """Accumulated reward of every recommender at a 1/3/6-month retro, with its verdict."""
+    from .. import scoring
+    return {"profile": scoring.PROFILE.key, "horizon": horizon, "source": source,
+            "recommenders": scoring.ledger(db, str(horizon), source=source)}
+
+
+@router.get("/scores/{symbol}")
+def symbol_scores(symbol: str = SymbolPath, limit: int = Query(60, ge=1, le=1000), db: Database = Depends(get_db)):
+    """The latest logged recommendations for one ticker: what each recommender did, the daily mark
+    and the rewards joined so far."""
+    docs = list(db.decision_log.find({"symbol": symbol}, {"cost": 0}).sort("asof", -1).limit(limit))
+    if not docs:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"no logged recommendations for {symbol}")
+    for d in docs:
+        d.pop("_id", None)
+        d.pop("run_id", None)
+    return docs
