@@ -140,6 +140,7 @@ def test_ledger_accumulates_per_recommender(db, world):  # noqa: F811
     scoring.resolve_pending(db, LATER)
     rows = {r["recommender"]: r for r in scoring.ledger(db, "21")}
     assert "site" in rows and any(k.startswith("signal:") for k in rows)
+    assert not any(k.startswith("paper:") for k in rows)                # actual orders are their own population
     # recompute one recommender by hand from the log
     rec = next(k for k in rows if k.startswith("signal:"))
     vals = [scoring.recommender_reward(d, rec, "21") for d in db.decision_log.find()]
@@ -163,9 +164,13 @@ def test_paper_orders_are_scored_on_their_actual_fills(db, world):  # noqa: F811
     scoring.log_live_decisions(db, EVENING)
     out = scoring.score_paper_orders(db, LATER)
     assert out["scored"] == closed and scoring.score_paper_orders(db, LATER)["scored"] == 0
+    from stocks_service.paper.report import _closed
+    booked = sorted(_closed(db, "base"))                                  # what the account actually booked
+    assert sorted(p["net_return"] for p in db.paper_rewards.find({"result": {"$ne": "not_filled"}})) == pytest.approx(booked)
     for p in db.paper_rewards.find({"result": {"$ne": "not_filled"}}):
         assert p["recommender"] == "paper:base" and -1 < p["reward"] < 1
         assert p["reward"] == pytest.approx(scoring.squash(scoring.utility(p["excess"], p["mae"], p["sigma"])))
+    assert [r["recommender"] for r in scoring.paper_ledger(db)] == ["paper:base"]
 
 
 # --- replay -------------------------------------------------------------------------------------------
@@ -217,3 +222,101 @@ def test_replay_decisions_equal_live_decisions(db, world):  # noqa: F811
 def test_scoring_is_a_timed_tick_step():
     from stocks_service import ops
     assert list(ops.STEPS)[-1] == "scoring"
+
+
+# --- review fixes -------------------------------------------------------------------------------------
+
+def test_live_and_replayed_records_never_collide(db, world):  # noqa: F811
+    from stocks_service.research.protocol import holdout_window
+    hs, _ = holdout_window(db)
+    # the outlook's session is after the holdout start, so replay cannot reach it; use a direct collision
+    # check on the ids instead: same session and ticker, different sources, different documents
+    assert scoring._doc_id("live", "2024-08-01", "NVDA") != scoring._doc_id("replay", "2024-08-01", "NVDA")
+    scoring.replay(db, start=dt.date(2024, 8, 1), end=dt.date(2024, 8, 2), now=EVENING, log=None, symbols=["NVDA"])
+    db.decision_log.insert_one({**db.decision_log.find_one({"source": "replay"}), "_id": "live:2024-08-01:NVDA",
+                                "source": "live"})
+    assert db.decision_log.count_documents({"asof": "2024-08-01", "symbol": "NVDA"}) == 2
+    assert hs.isoformat() > "2024-08-01"
+
+
+def test_a_late_ticker_is_logged_from_the_rebuilt_outlook(db, world):  # noqa: F811
+    run = db.outlook_runs.find_one(sort=[("created_at", -1)])
+    late = "INTC"
+    first = {**run, "_id": None}
+    first.pop("_id")
+    first["rows"] = [r for r in run["rows"] if r["symbol"] != late]
+    first["created_at"] = EVENING - dt.timedelta(minutes=30)
+    db.outlook_runs.delete_many({})
+    db.outlook_runs.insert_one(first)
+    scoring.log_live_decisions(db, EVENING)
+    assert late not in db.decision_log.distinct("symbol")
+    before = {d["_id"]: d["created_at"] for d in db.decision_log.find()}
+    rebuilt = {**run}
+    rebuilt.pop("_id")
+    db.outlook_runs.insert_one(rebuilt)                                   # the session rebuilt with INTC's close
+    out = scoring.log_live_decisions(db, EVENING + dt.timedelta(hours=1))
+    assert out["logged"] == 1 and late in db.decision_log.distinct("symbol")
+    assert {d["_id"]: d["created_at"] for d in db.decision_log.find({"symbol": {"$ne": late}})} == before   # immutable
+
+
+def test_the_logged_pick_is_what_was_published_after_a_pause(db, world):  # noqa: F811
+    """A row sourced from a strategy that is paused before logging is logged as the website shows it:
+    with the strategy's estimate withheld (base rate or nothing), not the stale signal estimate."""
+    run = db.outlook_runs.find_one(sort=[("created_at", -1)])
+    row = next(r for r in run["rows"] if r["symbol"] == "NVDA" and r["side"] == "long")
+    i = run["rows"].index(row)
+    est = {**(row.get("estimate") or row["base_rate"]), "mean_excess": 0.2, "p_win": 0.9}
+    db.outlook_runs.update_one({"_id": run["_id"]}, {"$set": {f"rows.{i}.source": "signal:macd@1", f"rows.{i}.grade": "B",
+                                                              f"rows.{i}.estimate": est,
+                                                              f"rows.{i}.exp_excess_6m": 0.2}})
+    db.strategy_versions.update_one({"_id": "macd@1"}, {"$set": {"status": "paused"}}, upsert=True)
+    scoring.log_live_decisions(db, EVENING)
+    doc = db.decision_log.find_one({"symbol": "NVDA", "source": "live"})
+    assert doc["site"]["source"] != "signal:macd@1" and doc["site"].get("p_win") != 0.9
+    assert doc["status_snapshot_at"] == EVENING
+
+
+def test_a_data_gap_stays_pending_until_the_bar_arrives(db, world):  # noqa: F811
+    scoring.log_live_decisions(db, EVENING)
+    missing = dt.datetime(2025, 4, 1, tzinfo=UTC)          # the entry session itself: every plan needs it
+    db.bars.insert_many([b for b in world if not (b["symbol"] == "NVDA" and b["session"] == missing)])
+    out = scoring.resolve_pending(db, LATER)
+    assert out["data_gaps"] >= 1
+    nvda = db.decision_log.find_one({"symbol": "NVDA"})
+    assert "21" in nvda["gaps"] and "21" in nvda["pending"] and "21" not in nvda["rewards"]
+    db.bars.insert_many([b for b in world if b["symbol"] == "NVDA" and b["session"] == missing])
+    scoring.resolve_pending(db, LATER)
+    nvda = db.decision_log.find_one({"symbol": "NVDA"})
+    assert "21" in nvda["rewards"] and "21" not in nvda.get("gaps", {}) and "21" not in nvda["pending"]
+
+
+def test_marks_recompute_only_when_prices_change_and_include_costs(db, world):  # noqa: F811
+    scoring.log_live_decisions(db, EVENING)
+    db.bars.insert_many([b for b in world if b["session"] <= dt.datetime(2025, 4, 15, tzinfo=UTC)])
+    first = scoring.mark_open(db, LATER)
+    assert first["marked"] > 0
+    assert scoring.mark_open(db, LATER) == {"marked": 0, "unchanged": first["marked"]}
+    db.bars.insert_many([b for b in world if b["session"] > dt.datetime(2025, 4, 15, tzinfo=UTC)])
+    assert scoring.mark_open(db, LATER)["marked"] == first["marked"]
+    for d in db.decision_log.find({"source": "live"}):
+        for side in scoring.SIDES:
+            m = (d.get("mark") or {}).get(side)
+            if m and m.get("state") == "open":
+                assert m["includes_estimated_exit_costs"] and m["elapsed"] >= 1
+
+
+def test_replay_matches_live_eligibility_and_takes_new_strategies(db, world):  # noqa: F811
+    from stocks_service.strategies import all_specs
+    scoring.replay(db, start=dt.date(2024, 8, 1), end=dt.date(2024, 9, 3), now=EVENING, log=None, symbols=["NVDA"])
+    specs = {s.key: s for s in all_specs()}
+    for d in db.decision_log.find({"source": "replay"}):
+        assert set(d["calls"]) <= set(specs)                                # only eligible strategies decided
+    # a strategy registered after the replay: drop one strategy's calls, replay again -> its calls come back,
+    # and the stored rewards (full information) are untouched
+    key = next(iter(specs))
+    before = {d["_id"]: d["rewards"] for d in db.decision_log.find({"source": "replay"})}
+    db.decision_log.update_many({"source": "replay"}, {"$unset": {f"calls.{key}": "", f"recommenders.signal:{key}": ""}})
+    scoring.replay(db, start=dt.date(2024, 8, 1), end=dt.date(2024, 9, 3), now=EVENING, log=None, symbols=["NVDA"])
+    for d in db.decision_log.find({"source": "replay"}):
+        assert key in d["calls"] and f"signal:{key}" in d["recommenders"]
+        assert d["rewards"] == before[d["_id"]]

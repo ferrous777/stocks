@@ -991,7 +991,9 @@ def score_ledger(horizon: Literal[21, 63, 126] = Query(...), source: Literal["li
     """Accumulated reward of every recommender at a 1/3/6-month retro, with its verdict."""
     from .. import scoring
     return {"profile": scoring.PROFILE.key, "horizon": horizon, "source": source,
-            "recommenders": scoring.ledger(db, str(horizon), source=source)}
+            "recommenders": scoring.ledger(db, str(horizon), source=source),
+            # actual paper orders, each held to its own exit: a separate population, never mixed in
+            "paper_orders": scoring.paper_ledger(db) if source in (None, "live") else []}
 
 
 @router.get("/scores/{symbol}")

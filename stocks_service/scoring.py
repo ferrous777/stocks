@@ -46,7 +46,7 @@ from .levels import LevelsUnavailable, atr_levels
 from .outlook.build import cost_profile_from_doc, latest_cost_profile
 from .research.backtest import _irx_rate
 from .research.series import SymbolSeries
-from .sim import DataGapError, ExecutionPolicy, TradePlan, net_trade, simulate_trade
+from .sim import DataGapError, ExecutionPolicy, Outcome, TradePlan, net_trade, simulate_trade
 from .sim.costs import CostProfile
 from .strategies import all_specs
 from .strategies.indicators import true_range
@@ -106,13 +106,17 @@ def brier_bonus(p_win: float, win: bool, profile: ScoringProfile = PROFILE) -> f
 
 
 def max_adverse_excursion(side: str, fill: float, bars, fill_session: dt.date, exit_session: dt.date,
-                          exit_price: float) -> float:
-    """Worst move against the position from the fill bar up to the exit (fraction of the fill price)."""
+                          exit_price: float, *, last_bar_complete: bool = False) -> float:
+    """Worst move against the position from the fill bar up to the exit (fraction of the fill price).
+
+    For a realized exit the exit bar contributes only its open and the exit price (what happened after
+    the exit is not the position's). For a mark at the latest close (``last_bar_complete``) the whole
+    last session was held, so its full adverse extreme counts."""
     worst = exit_price
     for b in bars:
         if b.session < fill_session or b.session > exit_session:
             continue
-        if b.session == exit_session and b.session != fill_session:
+        if b.session == exit_session and b.session != fill_session and not last_bar_complete:
             worst = min(worst, b.o) if side == "long" else max(worst, b.o)
             continue
         worst = min(worst, b.l) if side == "long" else max(worst, b.h)
@@ -151,8 +155,11 @@ def horizon_outcome(series: SymbolSeries, irx: SymbolSeries, side: str, plan: di
 
 def mark_to_market(series: SymbolSeries, irx: SymbolSeries, side: str, plan: dict, decided: dt.date,
                    cost: CostProfile, sigma1: float, profile: ScoringProfile = PROFILE) -> dict | None:
-    """Provisional reward of an open recommendation today: the plan's result so far, or its position
-    valued at the latest close. None when no session has traded since the decision."""
+    """Provisional reward of an open recommendation today: the plan's result if it has exited, or its
+    position valued **as if closed at the latest close** -- net of entry and estimated exit costs,
+    dividends and borrow accrued so far, over T-bills (the shared ``net_trade`` conventions).
+    sigma scales with the sessions actually elapsed: through the exit for an exited plan, through the
+    latest close for an open one. None when no session has traded since the decision."""
     bars = series.bars_after(decided, 10_000)
     if not bars:
         return None
@@ -161,23 +168,26 @@ def mark_to_market(series: SymbolSeries, irx: SymbolSeries, side: str, plan: dic
         oc = simulate_trade(tp, bars, sessions.next_session(decided), ExecutionPolicy())
     except DataGapError as e:
         return {"status": "data_gap", "error": str(e)}
-    n = len(bars)
-    sigma = sigma1 * math.sqrt(max(1, n))
     if oc.result == "not_filled":
         return {"session": bars[0].session.isoformat(), "state": "not_filled", "reward": 0.0}
+    divs = series.dividends_on_basis(decided)
+    qty = REFERENCE_NOTIONAL / oc.fill_price
     if oc.result != "unresolved":
-        nt = net_trade(oc, side, REFERENCE_NOTIONAL / oc.fill_price, cost, series.dividends_on_basis(decided))
+        elapsed = next(i for i, b in enumerate(bars) if b.session == oc.exit_session) + 1
+        nt = net_trade(oc, side, qty, cost, divs)
         excess = nt.net_return - _irx_rate(irx, decided) * (oc.exit_session - oc.fill_session).days / 360
         mae = max_adverse_excursion(side, oc.fill_price, bars, oc.fill_session, oc.exit_session, oc.exit_price)
-        return {"session": oc.exit_session.isoformat(), "state": oc.result,
-                "reward": squash(utility(excess, mae, sigma, profile)), "excess": excess}
+        return {"session": oc.exit_session.isoformat(), "state": oc.result, "elapsed": elapsed, "excess": excess,
+                "reward": squash(utility(excess, mae, sigma1 * math.sqrt(elapsed), profile))}
     last = bars[-1]
-    sign = 1 if side == "long" else -1
-    gross = sign * (last.c - oc.fill_price) / oc.fill_price
-    excess = gross - _irx_rate(irx, decided) * (last.session - oc.fill_session).days / 360   # costs not yet paid
-    mae = max_adverse_excursion(side, oc.fill_price, bars, oc.fill_session, last.session, last.c)
-    return {"session": last.session.isoformat(), "state": "open", "excess": excess,
-            "reward": squash(utility(excess, mae, sigma, profile))}
+    held = Outcome("timeout", oc.fill_session, oc.fill_price, last.session, last.c, len(bars) - 1)
+    nt = net_trade(held, side, qty, cost, divs)          # includes the estimated cost of closing at this price
+    excess = nt.net_return - _irx_rate(irx, decided) * (last.session - oc.fill_session).days / 360
+    mae = max_adverse_excursion(side, oc.fill_price, bars, oc.fill_session, last.session, last.c,
+                                last_bar_complete=True)
+    return {"session": last.session.isoformat(), "state": "open", "elapsed": len(bars), "excess": excess,
+            "includes_estimated_exit_costs": True,
+            "reward": squash(utility(excess, mae, sigma1 * math.sqrt(len(bars)), profile))}
 
 
 # --- context ----------------------------------------------------------------------------------------
@@ -257,8 +267,10 @@ def site_action(rows_by_side: dict) -> dict:
 
 # --- decision log ---------------------------------------------------------------------------------
 
-def _doc_id(asof: str, symbol: str) -> str:
-    return f"{asof}:{symbol}"
+def _doc_id(source: str, asof: str, symbol: str) -> str:
+    """Live and replayed records are separate documents: replaying a session never blocks (or replaces)
+    the snapshot that was actually published, and holdout exclusions stay on the replay side."""
+    return f"{source}:{asof}:{symbol}"
 
 
 def _pending_due(asof: dt.date) -> dict:
@@ -271,21 +283,31 @@ def _pending_due(asof: dt.date) -> dict:
     return out
 
 
-def log_live_decisions(db: Database, now: dt.datetime) -> dict:
-    """Log every ticker of the latest outlook build of each session not yet logged (once per session)."""
+def log_live_decisions(db: Database, now: dt.datetime, recent_sessions: int = 10) -> dict:
+    """Log each ticker of the latest outlook build of each recent session, once per (session, ticker).
+
+    Checked per ticker, so a ticker that arrives late (the tick rebuilds the session's outlook when a
+    missing close comes in) is logged from the rebuilt outlook; tickers already logged keep their first,
+    immutable snapshot. What is logged is what was published: the build's rows with the strategy
+    statuses applied as the website and MCP show them (``apply_current_status``), at logging time --
+    which is the same tick as the build in normal operation."""
+    from .outlook.build import apply_current_status
     runs: dict = {}
     for r in db.outlook_runs.find({}, {"asof": 1, "created_at": 1}).sort([("created_at", 1), ("_id", 1)]):
         runs[r["asof"]] = r
+    statuses = {v["_id"]: v.get("status", "research") for v in db.strategy_versions.find({}, {"status": 1})}
     logged = skipped = 0
     cache: dict[str, SymbolSeries] = {}
-    for asof, meta in sorted(runs.items()):
-        if db.decision_log.find_one({"asof": asof, "source": LIVE}, {"_id": 1}):
-            continue
-        run = db.outlook_runs.find_one({"_id": meta["_id"]}, {"rows": 1, "cost": 1, "asof": 1})
+    for asof in sorted(runs)[-recent_sessions:]:
+        meta = runs[asof]
+        have = set(db.decision_log.distinct("symbol", {"asof": asof, "source": LIVE}))
+        run = db.outlook_runs.find_one({"_id": meta["_id"]}, {"rows": 1, "cost": 1, "asof": 1, "cash_return_6m": 1})
+        run = apply_current_status(run, statuses)
         d = dt.date.fromisoformat(asof)
         by_symbol: dict = {}
         for row in run["rows"]:
-            by_symbol.setdefault(row["symbol"], {})[row["side"]] = row
+            if row["symbol"] not in have:
+                by_symbol.setdefault(row["symbol"], {})[row["side"]] = row
         ops = []
         for sym, rows in sorted(by_symbol.items()):
             plans = {s: rows[s]["plan"] for s in SIDES if rows.get(s) and rows[s].get("plan")}
@@ -307,7 +329,7 @@ def log_live_decisions(db: Database, now: dt.datetime) -> dict:
             series = cache.get(sym) or cache.setdefault(sym, SymbolSeries.from_db(db, sym))
             ctx = context_features(series.view_at(d)) if series.has_bar(d) else {}
             doc = _decision_doc(asof, sym, LIVE, now, close, atr, plans, calls, recommenders, run["cost"], ctx,
-                                run_id=run["_id"], site=site,
+                                run_id=run["_id"], site=site, status_snapshot_at=now,
                                 umpires={s: rows[s].get("umpires") for s in SIDES if rows.get(s)})
             ops.append(UpdateOne({"_id": doc["_id"]}, {"$setOnInsert": doc}, upsert=True))
         if ops:
@@ -321,7 +343,7 @@ def _decision_doc(asof: str, sym: str, source: str, now, close, atr, plans, call
     if not (close and close > 0 and atr and atr > 0):
         raise ScoringError(f"{sym} {asof}: close {close} and ATR {atr} must be positive to scale rewards")
     d = dt.date.fromisoformat(asof)
-    return {"_id": _doc_id(asof, sym), "asof": asof, "symbol": sym, "source": source, "created_at": now,
+    return {"_id": _doc_id(source, asof, sym), "asof": asof, "symbol": sym, "source": source, "created_at": now,
             "profile": PROFILE.key, "close": close, "atr": atr, "sigma1": atr / close, "plans": plans,
             "calls": calls, "recommenders": recommenders, "cost": cost, "context": ctx,
             "due": _pending_due(d), "pending": [str(h) for h in HORIZONS], "rewards": {}, **extra}
@@ -362,31 +384,56 @@ def resolve_pending(db: Database, now: dt.datetime, limit: int = 20_000) -> dict
             if "pending" in states:
                 still += 1
                 continue
-            if "data_gap" in states:
+            if "data_gap" in states:   # keep it pending: it resolves once the missing session's bar arrives
                 gaps += 1
+                sets[f"gaps.{h}"] = {"at": now, "errors": [r[s].get("error") for s in SIDES
+                                                           if r.get(s, {}).get("status") == "data_gap"]}
+                continue
             sets[f"rewards.{h}"] = {**r, "resolved_at": now}
             done.append(h)
-        if done:
-            db.decision_log.update_one({"_id": doc["_id"]}, {"$set": sets, "$pull": {"pending": {"$in": done}}})
+        if sets:
+            upd = {"$set": sets}
+            if done:
+                upd["$pull"] = {"pending": {"$in": done}}
+                upd["$unset"] = {f"gaps.{h}": "" for h in done if (doc.get("gaps") or {}).get(h)}
+                if not upd["$unset"]:
+                    del upd["$unset"]
+            db.decision_log.update_one({"_id": doc["_id"]}, upd)
             resolved += len(done)
     return {"resolved": resolved, "pending": still, "data_gaps": gaps}
 
 
+def _data_version(db: Database, symbol: str) -> str:
+    """Changes whenever the ticker's daily bars change: a new close, or a late bar filling a gap."""
+    last = db.bars.find_one({"symbol": symbol, "interval": "1d"}, {"session": 1}, sort=[("session", -1)])
+    n = db.bars.count_documents({"symbol": symbol, "interval": "1d"})
+    return f"{last['session'].date().isoformat() if last else None}:{n}"
+
+
 def mark_open(db: Database, now: dt.datetime, limit: int = 5_000) -> dict:
-    """Refresh the provisional (mark-to-market) reward of each live decision still awaiting a horizon."""
+    """Refresh the provisional (mark-to-market) reward of each live decision still awaiting a horizon,
+    only when that ticker's bars (or ^IRX) changed since its last mark."""
     cache: dict[str, SymbolSeries] = {}
-    irx = SymbolSeries.from_db(db, "^IRX")
-    n = 0
+    versions: dict[str, str] = {}
+    irx_v = _data_version(db, "^IRX")
+    irx = None
+    n = skipped = 0
     for doc in db.decision_log.find({"source": LIVE, "pending.0": {"$exists": True}}).limit(limit):
-        series = cache.get(doc["symbol"]) or cache.setdefault(doc["symbol"], SymbolSeries.from_db(db, doc["symbol"]))
+        sym = doc["symbol"]
+        v = f"{versions.get(sym) or versions.setdefault(sym, _data_version(db, sym))}|{irx_v}"
+        if (doc.get("mark") or {}).get("data_version") == v:
+            skipped += 1
+            continue
+        irx = irx or SymbolSeries.from_db(db, "^IRX")
+        series = cache.get(sym) or cache.setdefault(sym, SymbolSeries.from_db(db, sym))
         cost = cost_profile_from_doc(doc["cost"])
         d = dt.date.fromisoformat(doc["asof"])
         mark = {side: mark_to_market(series, irx, side, doc["plans"][side], d, cost, doc["sigma1"])
                 for side in SIDES if side in doc["plans"]}
         db.decision_log.update_one({"_id": doc["_id"]}, {"$set": {"mark": {**mark, "abstain": {"reward": PROFILE.abstain},
-                                                                             "at": now}}})
+                                                                             "at": now, "data_version": v}}})
         n += 1
-    return {"marked": n}
+    return {"marked": n, "unchanged": skipped}
 
 
 def recommender_reward(doc: dict, recommender: str, h: str) -> float | None:
@@ -408,6 +455,18 @@ def recommender_reward(doc: dict, recommender: str, h: str) -> float | None:
 
 # --- paper accounts ----------------------------------------------------------------------------------
 
+def order_net_return(db: Database, o: dict) -> float:
+    """Net return the paper account booked on a closed order: its executions (fees included) plus its
+    ledger events (dividends, borrow), over the entry notional -- ``paper.report._closed``'s method, so
+    minimum commissions and split-adjusted quantities are exactly as booked."""
+    flows = 0.0
+    for x in db.executions.find({"order_id": o["_id"]}):
+        flows += (-1 if x["side"] in ("buy", "cover") else 1) * x["qty"] * x["price"] - x["fees"]
+    flows += sum(e["amount"] for e in db.ledger_events.find({"account_id": o["account_id"],
+                                                             "ref": {"$regex": f":{o['_id']}:"}}))
+    return flows / (o["fill_price"] * o["qty"])
+
+
 def score_paper_orders(db: Database, now: dt.datetime) -> dict:
     """Score every closed paper order on its actual fills (recommender ``paper:<account>``)."""
     irx = SymbolSeries.from_db(db, "^IRX")
@@ -417,8 +476,7 @@ def score_paper_orders(db: Database, now: dt.datetime) -> dict:
     for o in db.orders.find({"status": {"$in": ["closed", "not_filled"]}}).sort("placed_at", 1):
         if o["_id"] in done:
             continue
-        acc = db.accounts.find_one({"_id": o["account_id"]}, {"cost_profile": 1})
-        log = db.decision_log.find_one({"_id": _doc_id(o["outlook_asof"], o["symbol"])}, {"sigma1": 1})
+        log = db.decision_log.find_one({"_id": _doc_id(LIVE, o["outlook_asof"], o["symbol"])}, {"sigma1": 1})
         if log is None:
             skipped += 1   # the decision was never logged (e.g. placed before scoring existed): no sigma at asof
             continue
@@ -430,24 +488,18 @@ def score_paper_orders(db: Database, now: dt.datetime) -> dict:
             scored += 1
             continue
         series = cache.get(o["symbol"]) or cache.setdefault(o["symbol"], SymbolSeries.from_db(db, o["symbol"]))
-        from .sim import Outcome
         fs, xs = o["fill_session"].date(), o["exit_session"].date()
-        oc = Outcome(o["result"], fs, o["fill_price"], xs, o["exit_price"], None)
-        cost_doc = db.cost_profiles.find_one({"_id": (acc or {}).get("cost_profile")})
-        if cost_doc is None:
-            skipped += 1
-            continue
         d = dt.date.fromisoformat(o["outlook_asof"])
-        nt = net_trade(oc, o["side"], REFERENCE_NOTIONAL / o["fill_price"], cost_profile_from_doc(cost_doc),
-                       series.dividends_on_basis(d))
+        net = order_net_return(db, o)      # what the account actually booked, as the paper report computes it
         held = len(sessions.sessions_between(fs, xs))
         sigma = log["sigma1"] * math.sqrt(max(1, held))
-        excess = nt.net_return - _irx_rate(irx, d) * (xs - fs).days / 360
+        excess = net - _irx_rate(irx, d) * (xs - fs).days / 360
         bars = series.bars_after(d, held + 2)
         mae = max_adverse_excursion(o["side"], o["fill_price"], bars, fs, xs, o["exit_price"])
         u = utility(excess, mae, sigma)
         try:
-            db.paper_rewards.insert_one({**base, "result": o["result"], "sessions_held": held, "excess": excess,
+            db.paper_rewards.insert_one({**base, "result": o["result"], "sessions_held": held, "net_return": net,
+                                         "excess": excess,
                                          "mae": mae, "sigma": sigma, "utility": u, "reward": squash(u)})
             scored += 1
         except DuplicateKeyError:
@@ -471,21 +523,34 @@ def ledger(db: Database, h: str, *, source: str | None = None, half_life: float 
             if r is not None:
                 per.setdefault(rec, {}).setdefault(doc["asof"], []).append(r)
                 abstained[rec] = abstained.get(rec, 0) + (action == "abstain")
-    if source in (None, LIVE):   # paper orders are live by nature
-        for p in db.paper_rewards.find({}, {"recommender": 1, "asof": 1, "reward": 1}):
-            per.setdefault(p["recommender"], {}).setdefault(p["asof"], []).append(p["reward"])
+    return _summarize(per, abstained, int(h), half_life)
+
+
+def paper_ledger(db: Database, half_life: float = 63.0) -> list[dict]:
+    """Paper accounts scored on their actual orders, each held to its own exit (not a fixed horizon):
+    a separate population from the horizon ledger, reported alongside it, never mixed into it."""
+    per: dict[str, dict[str, list[float]]] = {}
+    for p in db.paper_rewards.find({}, {"recommender": 1, "asof": 1, "reward": 1}):
+        per.setdefault(p["recommender"], {}).setdefault(p["asof"], []).append(p["reward"])
+    rows = _summarize(per, {}, 21, half_life)
+    for r in rows:
+        r["horizon"] = "held to exit"
+    return rows
+
+
+def _summarize(per: dict, abstained: dict, block: int, half_life: float) -> list[dict]:
     out = []
     for rec, by_day in per.items():
         days = sorted(by_day)
         flat = [x for d in days for x in by_day[d]]
         daily = np.array([np.mean(by_day[d]) for d in days])
         w = 0.5 ** (np.arange(len(daily))[::-1] / half_life)
-        row = {"recommender": rec, "horizon": int(h), "n": len(flat), "sessions": len(days),
+        row = {"recommender": rec, "horizon": block, "n": len(flat), "sessions": len(days),
                "total": float(np.sum(flat)), "mean": float(np.mean(flat)),
                "ew_mean": float(np.sum(w * daily) / np.sum(w)),
                "hit_rate": float(np.mean([x > 0 for x in flat])),
                "abstain_share": abstained.get(rec, 0) / len(flat)}
-        row.update(_verdict(daily, block=int(h)))
+        row.update(_verdict(daily, block=block))
         out.append(row)
     out.sort(key=lambda r: -r["ew_mean"])
     return out
@@ -555,6 +620,8 @@ def replay(db: Database, *, start: dt.date, end: dt.date | None, now: dt.datetim
                 continue
             calls = {}
             for spec in specs:
+                if len(view) < spec.min_bars:      # the live builder's rule: not enough history, no decision
+                    continue
                 dec = decide(view, spec)
                 calls[spec.key] = {"direction": dec.direction, "strength": dec.strength}
             recommenders = {f"signal:{k}": strategy_action(v["direction"]) for k, v in calls.items()}
@@ -565,7 +632,14 @@ def replay(db: Database, *, start: dt.date, end: dt.date | None, now: dt.datetim
                     doc["pending"].remove(hz)
                     doc["rewards"][hz] = {"status": "excluded",
                                           "reason": f"the outcome window reaches the sealed holdout ({hw[0]})"}
-            ops.append(UpdateOne({"_id": doc["_id"]}, {"$setOnInsert": doc}, upsert=True))
+            # Strategy calls are pure point-in-time functions of (version, view), so they are (re)set: a strategy
+            # registered after an earlier replay gets its calls on already-replayed sessions, and is scored
+            # immediately from the stored full-information rewards. Everything else is set once.
+            first = {k: v for k, v in doc.items() if k not in ("calls", "recommenders")}
+            calls_set = {f"calls.{k}": v for k, v in calls.items()}
+            calls_set.update({f"recommenders.signal:{k}": a for k, a in
+                              ((k, strategy_action(v["direction"])) for k, v in calls.items())})
+            ops.append(UpdateOne({"_id": doc["_id"]}, {"$setOnInsert": first, "$set": calls_set}, upsert=True))
         if ops:
             res = db.decision_log.bulk_write(ops, ordered=False)
             written += res.upserted_count

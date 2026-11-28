@@ -133,8 +133,8 @@ INDEXES: dict[str, list[IndexModel]] = {
         IndexModel([("expires_at", ASCENDING)], name="ttl_expires_at", expireAfterSeconds=0),
     ],
     "decision_log": [   # one logged recommendation context per (session, symbol); rewards joined later
-        IndexModel([("asof", ASCENDING), ("symbol", ASCENDING)], name="asof_symbol", unique=True),
-        IndexModel([("source", ASCENDING), ("asof", ASCENDING)], name="source_asof"),
+        IndexModel([("source", ASCENDING), ("asof", ASCENDING), ("symbol", ASCENDING)], name="source_asof_symbol",
+                   unique=True),
         IndexModel([("pending", ASCENDING), ("asof", ASCENDING)], name="pending_asof"),
     ],
     "paper_rewards": [
