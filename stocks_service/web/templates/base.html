@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>{% block title %}Stocks{% endblock %}</title>
 <script>
   // Apply a saved theme choice before first paint (no flash). Storage may be blocked; then follow the OS.
@@ -26,7 +26,7 @@
   </nav>
   {% endif %}
   <div class="app-header__actions">
-    <button type="button" class="btn btn--ghost btn--sm" id="theme-toggle" title="Switch between system, light and dark theme">Theme: system</button>
+    <button type="button" class="btn btn--ghost btn--sm" data-theme-toggle title="Switch between system, light and dark theme">Theme: system</button>
     {% if request.session.get("user") %}
     <a class="btn btn--ghost btn--sm" href="/security"{% if page == "security" %} aria-current="page"{% endif %}>Security</a>
     <form method="post" action="/logout">{{ ui.button("Log out", size="sm") }}</form>
@@ -34,18 +34,52 @@
   </div>
 </div></header>
 <main class="app-main">{% block content %}{% endblock %}</main>
+{% if request.session.get("user") %}
+{#- Phone navigation: the four main pages stay visible at the bottom; the rest is under More. -#}
+{% set more_pages = ("research", "ops", "connect", "security") %}
+<nav class="tabbar" aria-label="Main (phone)">
+  {% for href, label, active, icon in [
+      ("/", "Dashboard", page in ("dashboard", "symbol"), "M3 12h4l3-8 4 16 3-8h4"),
+      ("/outlook", "Outlook", page == "outlook", "M3 17l6-6 4 4 8-8M15 7h6v6"),
+      ("/accounts", "Accounts", page in ("accounts", "account"), "M3 7h18v12H3zM3 11h18M7 15h3"),
+      ("/paper", "Paper", page in ("paper", "paper_account"), "M6 3h9l4 4v14H6zM14 3v5h5M9 13h7M9 17h7")] %}
+  <a class="tabbar__item" href="{{ href }}"{% if active %} aria-current="page"{% endif %}>
+    <svg viewBox="0 0 24 24" aria-hidden="true"><path d="{{ icon }}"/></svg><span>{{ label }}</span></a>
+  {% endfor %}
+  <details class="tabbar__more">
+    <summary class="tabbar__item"{% if page in more_pages %} aria-current="page"{% endif %}>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg><span>More</span></summary>
+    <div class="tabbar__sheet">
+      {{ ui.nav_link("/research", "Research", page == "research") }}
+      {{ ui.nav_link("/ops", "Ops", page == "ops") }}
+      {{ ui.nav_link("/docs", "API") }}
+      {{ ui.nav_link("/connect", "Connect", page == "connect") }}
+      {{ ui.nav_link("/security", "Security", page == "security") }}
+      <button type="button" class="nav__link" data-theme-toggle>Theme: system</button>
+      <form method="post" action="/logout"><button type="submit" class="nav__link">Log out</button></form>
+    </div>
+  </details>
+</nav>
+{% endif %}
 <script>
   (function () {
-    var order = ["system", "light", "dark"], root = document.documentElement, btn = document.getElementById("theme-toggle");
+    var order = ["system", "light", "dark"], root = document.documentElement,
+        buttons = document.querySelectorAll("[data-theme-toggle]");
     function current() { return root.dataset.theme || "system"; }
-    function show() { btn.textContent = "Theme: " + current(); }
-    btn.addEventListener("click", function () {
+    function show() { buttons.forEach(function (b) { b.textContent = "Theme: " + current(); }); }
+    buttons.forEach(function (btn) { btn.addEventListener("click", function () {
       var next = order[(order.indexOf(current()) + 1) % order.length];
       if (next === "system") delete root.dataset.theme; else root.dataset.theme = next;
       try { if (next === "system") localStorage.removeItem("theme"); else localStorage.setItem("theme", next); } catch (e) {}
       show();
-    });
+    }); });
     show();
+    // The More menu closes on a tap outside it or Escape.
+    var more = document.querySelector(".tabbar__more");
+    if (more) {
+      document.addEventListener("click", function (e) { if (more.open && !more.contains(e.target)) more.open = false; });
+      document.addEventListener("keydown", function (e) { if (e.key === "Escape" && more.open) { more.open = false; more.querySelector("summary").focus(); } });
+    }
   })();
 </script>
 {% block scripts %}{% endblock %}

@@ -50,7 +50,7 @@
 
 <h2>Positions</h2>
 {% if holdings.error %}{% call ui.alert("negative") %}{{ holdings.error }}{% endcall %}{% endif %}
-{% call ui.table(["Symbol", ("Qty", "num"), ("Avg cost", "num"), ("Mark", "num"), ("Market value", "num"), ("Unrealized", "num")], pin_first=True) %}
+{% call ui.table(["Symbol", ("Qty", "num"), ("Avg cost", "num"), ("Mark", "num"), ("Market value", "num"), ("Unrealized", "num key")], pin_first=True) %}
   {% for p in holdings.positions %}
   <tr><td><a href="/symbol/{{ p.symbol }}">{{ p.symbol }}</a></td><td class="num {{ 'short' if p.qty < 0 }}">{{ '{:,.4g}'.format(p.qty) }}</td>
     <td class="num">{{ money(p.avg_cost) }}</td><td class="num">{{ money(p.mark) }}</td><td class="num">{{ money(p.market_value) }}</td>
@@ -59,7 +59,7 @@
 {% endcall %}
 
 <h2>Orders</h2>
-{% call ui.table(["Placed", "Symbol", "Side", ("Qty", "num"), ("Limit", "num"), ("Stop", "num"), ("Target", "num"), "Status", "Result",
+{% call ui.table(["Placed", "Symbol", "Side", ("Qty", "num"), ("Limit", "num"), ("Stop", "num"), ("Target", "num"), ("Status", "key"), "Result",
                   ("Fill", "num"), ("Exit", "num"), "Decided by"], pin_first=True) %}
   {% for o in orders %}
     <tr><td class="small">{{ o.placed_at.strftime('%Y-%m-%d %H:%M') }}</td><td><a href="/symbol/{{ o.symbol }}">{{ o.symbol }}</a></td>
@@ -76,7 +76,7 @@
 <a href="?history=all">Show the full history</a>.</p>{% endif %}
 
 <h2>Transactions</h2>
-{% call ui.table(["Time (UTC)", "Type", "Symbol", ("Qty", "num"), ("Price", "num"), ("Fees", "num"), ("Cash", "num")], compact=True) %}
+{% call ui.table(["Time (UTC)", "Type", "Symbol", ("Qty", "num"), ("Price", "num"), ("Fees", "num"), ("Cash", "num key")], compact=True) %}
   {% for t in tx.transactions %}
     <tr><td class="small">{{ t.ts[:16]|replace('T', ' ') }}</td><td>{{ t.type|replace('_', ' ') }}</td>
       <td>{% if t.symbol %}<a href="/symbol/{{ t.symbol }}">{{ t.symbol }}</a>{% endif %}</td>

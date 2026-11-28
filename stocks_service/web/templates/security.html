@@ -20,7 +20,7 @@ Passkeys belong to <code>{{ origin }}</code> and must be added again if the addr
 {% endif %}
 <h2>Passkeys</h2>
 {% if passkeys %}
-{% call ui.table(["Name", "Synced", "Added (UTC)", "Last used (UTC)", ""]) %}
+{% call ui.table(["Name", "Synced", "Added (UTC)", "Last used (UTC)", ("", "wide")]) %}
   {% for p in passkeys %}
   <tr><td>{{ p.name }}{% if p._id == current %} {{ ui.badge("this session", "info") }}{% endif %}</td>
     <td>{{ "yes" if p.synced else "no" }}</td><td>{{ p.created_at.strftime("%Y-%m-%d %H:%M") }}</td>

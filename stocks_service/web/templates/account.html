@@ -32,7 +32,7 @@
 
 <h2>Holdings</h2>
 {% call ui.table(["Symbol", ("Qty", "num"), ("Avg cost", "num"), ("Last close", "num"), ("Market value", "num"),
-                  ("Unrealized", "num"), ("Realized", "num"), "Protection"], pin_first=True) %}
+                  ("Unrealized", "num key"), ("Realized", "num"), ("Protection", "wide")], pin_first=True) %}
   {% for p in h.positions %}
     <tr><td><a href="/symbol/{{ p.symbol }}">{{ p.symbol }}</a></td><td class="num">{{ '{:,.4g}'.format(p.qty) }}</td>
       <td class="num">{{ '%.2f'|format(p.avg_cost) if p.avg_cost else '—' }}</td>
@@ -48,7 +48,7 @@
 <h2>Outlook for this account</h2>
 <p class="muted small prose">Six-month outlook rows for what you hold (and any validated new ideas). Grades and estimates
 are the same as on the <a href="/outlook">Outlook</a> page; nothing here is a validated recommendation until a strategy is active.</p>
-{% call ui.table(["Symbol", "Side", "Relation", "Grade", ("Exp. 6-mo return", "num"), ("10th / 90th pct", "num"),
+{% call ui.table(["Symbol", "Side", "Relation", "Grade", ("Exp. 6-mo return", "num key"), ("10th / 90th pct", "num"),
                   ("Your qty", "num"), ("Unrealized", "num")], pin_first=True) %}
   {% for r in rows %}
     <tr><td>{{ r.symbol }}</td><td class="{{ r.side }}">{{ r.side }}</td><td class="small">{{ r.kind|replace('_', ' ') }}</td>
@@ -66,7 +66,7 @@ are the same as on the <a href="/outlook">Outlook</a> page; nothing here is a va
 {% if tk %}
 <h2>Order tickets for the next session</h2>
 {% if tk.tickets %}
-{% call ui.table(["Symbol", "Action", ("Qty", "num"), "Order", ("Max loss", "num"), ("Exp. 6-mo vs cash", "num"), "Exits and notes"]) %}
+{% call ui.table(["Symbol", "Action", ("Qty", "num"), ("Order", "wide"), ("Max loss", "num"), ("Exp. 6-mo vs cash", "num key"), ("Exits and notes", "wide")]) %}
   {% for t in tk.tickets %}
     <tr><td>{{ t.symbol }}</td><td>{{ t.action }}</td><td class="num">{{ t.quantity }}</td>
       <td>Limit {{ '%.2f'|format(t.limit_price) }}, Day, before {{ t.place_before[:16]|replace('T', ' ') }} UTC</td>
@@ -83,7 +83,7 @@ are the same as on the <a href="/outlook">Outlook</a> page; nothing here is a va
 {% endif %}
 
 <h2>Breaks</h2>
-{% call ui.table(["Snapshot", "Symbol", ("Ledger", "num"), ("Reported", "num"), ("Difference", "num"), "Status"]) %}
+{% call ui.table(["Snapshot", "Symbol", ("Ledger", "num"), ("Reported", "num"), ("Difference", "num key"), "Status"]) %}
   {% for b in breaks %}
     <tr><td>{{ b.as_of.strftime('%Y-%m-%d') }}</td><td>{{ b.symbol }}</td><td class="num">{{ '{:,.4g}'.format(b.expected) }}</td>
       <td class="num">{{ '{:,.4g}'.format(b.reported) }}</td><td class="num">{{ '{:+,.4g}'.format(b.diff) }}</td>

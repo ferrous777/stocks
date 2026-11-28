@@ -18,6 +18,7 @@ from pymongo.database import Database
 from ..api.deps import get_db
 from ..models import SYMBOL_PATTERN
 from . import data, passkeys
+from .cells import label_cells
 
 STATIC_DIR = Path(__file__).parent / "static"
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
@@ -30,6 +31,7 @@ def _asset_url(name: str) -> str:
 
 
 templates.env.globals["asset"] = functools.cache(_asset_url)
+templates.env.filters["label_cells"] = label_cells
 router = APIRouter(include_in_schema=False)
 
 

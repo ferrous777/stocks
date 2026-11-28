@@ -25,7 +25,7 @@
 
 {% if leaderboard %}
 <h2>All paper accounts</h2>
-{% call ui.table(["Account", "Trades for", ("Return", "num"), ("Equity", "num"), ("Sessions", "num"), ("Open orders", "num"),
+{% call ui.table(["Account", "Trades for", ("Return", "num key"), ("Equity", "num"), ("Sessions", "num"), ("Open orders", "num"),
                   ("Positions", "num"), ("Closed", "num"), "Processed through"], pin_first=True) %}
   {% for a in leaderboard %}
   <tr><td><a href="/paper/{{ a.account_id }}">{{ a.account_id }}</a></td><td>{{ a.trades_for }}</td>

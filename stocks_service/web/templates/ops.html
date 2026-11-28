@@ -10,7 +10,7 @@ The cron tick fires {{ cron.meaning }} (<code>{{ cron.schedule }}</code>); on ea
 {% if error %}{% call ui.alert("negative") %}{{ error }}{% endcall %}{% endif %}
 
 <h2>Schedule</h2>
-{% call ui.table(["Step", "Frequency", "What “auto” does", "Last run", ("Last duration", "num"), "Change"], pin_first=True) %}
+{% call ui.table(["Step", ("Frequency", "key"), ("What “auto” does", "wide"), "Last run", ("Last duration", "num"), ("Change", "wide")], pin_first=True) %}
   {% for s in schedule %}
   <tr><td><code>{{ s.step }}</code></td>
     <td>{{ ui.badge(s.mode|replace('_', ' ') ~ ((' ' ~ s.interval_minutes ~ ' min') if s.mode == 'interval' else ''),
@@ -37,7 +37,7 @@ minutes is the finest, since that is how often the tick fires); <strong>off</str
 
 <h2>Tick steps</h2>
 {% call ui.table(["Step", ("Runs", "num"), ("Skipped", "num"), ("Failed", "num"), ("Average", "num"), ("Median", "num"), ("95th pct", "num"),
-                  ("Max", "num"), ("Total time", "num")], pin_first=True) %}
+                  ("Max", "num"), ("Total time", "num")], pin_first=True, mobile="scroll") %}
   {% for r in steps %}
   <tr><td><code>{{ r.step }}</code></td><td class="num">{{ r.runs }}</td><td class="num muted">{{ r.skipped }}</td>
     <td class="num {{ 'neg' if r.failed }}">{{ r.failed }}</td><td class="num">{{ secs(r.avg) }}</td><td class="num">{{ secs(r.p50) }}</td>
@@ -46,7 +46,7 @@ minutes is the finest, since that is how often the tick fires); <strong>off</str
 {% endcall %}
 
 <h3>Recent ticks</h3>
-{% call ui.table(["Started (UTC)", "Status", ("Total", "num")] + steps_order, compact=True, pin_first=True) %}
+{% call ui.table(["Started (UTC)", "Status", ("Total", "num")] + steps_order, compact=True, pin_first=True, mobile="scroll") %}
   {% for t in ticks %}
   <tr><td class="small">{{ t.started_at.strftime('%m-%d %H:%M') }}</td>
     <td>{{ ui.badge(t.status, 'negative' if t.status == 'failed' else None) }}</td><td class="num">{{ secs(t.get('duration_s')) if t.status != 'running' else 'running' }}</td>
@@ -58,7 +58,7 @@ minutes is the finest, since that is how often the tick fires); <strong>off</str
 <p class="muted small">Hover a cell for why the step ran or was skipped. Ticks before this page existed have no per-step rows.</p>
 
 <h2>Jobs</h2>
-{% call ui.table(["Job", ("Runs", "num"), ("Failed", "num"), ("Average", "num"), ("95th pct", "num"), ("Max", "num"), "Last run"], pin_first=True) %}
+{% call ui.table(["Job", ("Runs", "num"), ("Failed", "num"), ("Average", "num"), ("95th pct", "num"), ("Max", "num"), "Last run"], pin_first=True, mobile="scroll") %}
   {% for j in jobs %}
   <tr><td><code>{{ j.kind }}</code></td><td class="num">{{ j.runs }}</td><td class="num {{ 'neg' if j.failed }}">{{ j.failed }}</td>
     <td class="num">{{ secs(j.avg) }}</td><td class="num">{{ secs(j.p95) }}</td><td class="num">{{ secs(j['max']) }}</td>
@@ -67,7 +67,7 @@ minutes is the finest, since that is how often the tick fires); <strong>off</str
 {% endcall %}
 
 <h2>Pages and API requests</h2>
-{% call ui.table(["Route", "Method", ("Requests", "num"), ("Average", "num"), ("Slowest", "num"), ("Total time", "num"), ("5xx", "num")], pin_first=True) %}
+{% call ui.table(["Route", "Method", ("Requests", "num"), ("Average", "num"), ("Slowest", "num"), ("Total time", "num"), ("5xx", "num")], pin_first=True, mobile="scroll") %}
   {% for r in requests %}
   <tr><td><code>{{ r.route }}</code></td><td class="small">{{ r.method }}</td><td class="num">{{ r.count }}</td>
     <td class="num">{{ ms(r.avg_ms) }}</td><td class="num">{{ ms(r.max_ms) }}</td><td class="num">{{ ms(r.total_ms) }}</td>
@@ -77,7 +77,7 @@ minutes is the finest, since that is how often the tick fires); <strong>off</str
 <p class="muted small">Sorted by total time, the best measure of where the server spends its effort.</p>
 
 <h2>MCP tools</h2>
-{% call ui.table(["Tool", ("Calls", "num"), ("Average", "num"), ("95th pct", "num"), ("Max", "num")], pin_first=True) %}
+{% call ui.table(["Tool", ("Calls", "num"), ("Average", "num"), ("95th pct", "num"), ("Max", "num")], pin_first=True, mobile="scroll") %}
   {% for t in mcp_tools %}
   <tr><td><code>{{ t.tool }}</code></td><td class="num">{{ t.runs }}</td><td class="num">{{ ms(t.avg) }}</td>
     <td class="num">{{ ms(t.p95) }}</td><td class="num">{{ ms(t['max']) }}</td></tr>
