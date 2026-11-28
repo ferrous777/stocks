@@ -63,11 +63,15 @@
     (label, "num") for a right-aligned numeric column, or (label, "num", tooltip). The call body
     renders the <tr> rows. pin_first keeps a short identifier column (a symbol, an account id) visible
     while the rest scrolls sideways on phones. -#}
-{% macro table(cols, compact=False, class_="", pin_first=False) -%}
-<div class="table-wrap{{ ' ' ~ class_ if class_ }}">
+{#- A data table. cols: header strings or (label, classes[, title]) tuples; classes "num" right-aligns, and on a
+    narrow screen "key" makes that column the card's headline figure and "wide" gives it the card's full width.
+    mobile: "cards" (default) shows each row as a labelled card when the table is narrow, for records read one
+    at a time; "scroll" keeps the table and scrolls it sideways, for numbers compared across rows. -#}
+{% macro table(cols, compact=False, class_="", pin_first=False, mobile="cards") -%}
+<div class="table-wrap table-wrap--{{ mobile }}{{ ' ' ~ class_ if class_ }}">
 <table class="table{{ ' table--compact' if compact }}{{ ' table--pin-first' if pin_first }}">
   <thead><tr>{% for c in cols %}{% if c is string %}<th>{{ c }}</th>{% else %}<th class="{{ c[1] }}"{% if c|length > 2 and c[2] %} title="{{ c[2] }}"{% endif %}>{{ c[0] }}</th>{% endif %}{% endfor %}</tr></thead>
-  <tbody>{{ caller() }}</tbody>
+  <tbody>{{ caller()|label_cells(cols) if mobile == 'cards' else caller() }}</tbody>
 </table>
 </div>
 {%- endmacro %}

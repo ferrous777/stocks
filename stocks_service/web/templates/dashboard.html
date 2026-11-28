@@ -15,7 +15,7 @@
 {% endcall %}
 {% endif %}
 
-{% set cols = ["Symbol", "Class", "Groups", ("Last close", "num"), ("Day", "num"), "As of"] %}
+{% set cols = ["Symbol", "Class", "Groups", ("Last close", "num"), ("Day", "num key"), "As of"] %}
 {% for k in strategy_keys %}{% set _ = cols.append((k.split('@')[0].replace('_', ' '), "", strategy_status[k])) %}{% endfor %}
 {% call ui.table(cols, class_="my-3", pin_first=True) %}
   {% for r in rows %}

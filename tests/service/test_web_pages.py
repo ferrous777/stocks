@@ -183,7 +183,7 @@ def test_account_page_can_show_the_full_order_history(db, world):  # noqa: F811
     with _client(db) as c:
         c.post("/login", data={"password": "pw"})
         page = c.get("/paper/base", params={"history": "all"}).text
-    assert page.count('<td class="small">2025-03-31 23:00</td>') == 4
+    assert page.count('<td class="small" data-label="Placed">2025-03-31 23:00</td>') == 4
 
 
 def test_transactions_replay_history_only_when_a_split_applies(db, world, monkeypatch):  # noqa: F811

@@ -181,7 +181,7 @@ shared sessions and 30 closed orders.</p>
 
 <h2>Tools</h2>
 <p class="muted small">Read from the running MCP server. Each also takes {% for p in identity_params %}<code>{{ p }}</code>{{ ", " if not loop.last }}{% endfor %}.</p>
-{% call ui.table(["Tool", "What it does", "Parameters"]) %}
+{% call ui.table(["Tool", ("What it does", "wide"), ("Parameters", "wide")]) %}
   {% for t in tools %}
   <tr><td><code>{{ t.name }}</code></td><td class="small" style="white-space:normal;min-width:260px">{{ t.description }}</td>
     <td class="small">{% for p in t.params %}<code>{{ p.name }}</code><span class="muted">: {{ p.type }}{% if not p.required %} = {{ p.default if p.default is not none else 'null' }}{% endif %}</span>{% if not loop.last %}<br>{% endif %}{% else %}<span class="muted">none</span>{% endfor %}</td></tr>

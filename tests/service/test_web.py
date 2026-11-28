@@ -215,13 +215,19 @@ def test_symbol_page_carries_full_history_and_calendar_years(db):
     assert years[0]["to_date"] and not years[1]["to_date"]
 
 
-def test_only_identifier_columns_are_pinned_on_phones(db):
+def test_identifier_columns_are_pinned_on_phones(db):
     _load_nvda(db)
     with _client(db) as c:
         _login(c)
         dashboard, research = c.get("/").text, c.get("/research").text
     assert 'class="table table--pin-first"' in dashboard          # symbol column stays visible
-    assert "table--pin-first" not in research                       # long descriptive first cells scroll normally
+    assert "No research report yet" in research   # (this fixture has no report, so check the template)
+    # Research comparison tables keep the strategy/benchmark name visible while their metrics scroll.
+    from stocks_service.web.routes import STATIC_DIR
+    src = (STATIC_DIR.parent / "templates" / "research.html").read_text()
+    for first in ('["Strategy", ("CAGR"', '["Benchmark", ("CAGR"'):
+        call = src.split(first, 1)[1].split("%}", 1)[0]
+        assert 'pin_first=True, mobile="scroll"' in call, first
 
 
 def test_connect_page_documents_the_live_mcp_server(db):

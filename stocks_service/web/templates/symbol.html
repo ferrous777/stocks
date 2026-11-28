@@ -31,7 +31,7 @@
 
 {% if d.years %}
 <h2>Calendar years</h2>
-{% call ui.table(["Year", ("Return", "num"), ("From", "num"), ("Close", "num"), ("High", "num"), ("Low", "num"), ("Sessions", "num")], compact=True, pin_first=True) %}
+{% call ui.table(["Year", ("Return", "num"), ("From", "num"), ("Close", "num"), ("High", "num"), ("Low", "num"), ("Sessions", "num")], compact=True, pin_first=True, mobile="scroll") %}
   {% for y in d.years %}
   <tr><td>{{ y.year }}{% if y.to_date %} <span class="muted small">to date</span>{% elif y.partial %} <span class="muted small">from {{ y.first }}</span>{% endif %}</td>
     <td class="num {{ 'pos' if y['return'] > 0 else 'neg' if y['return'] < 0 }}">{{ '%+.1f%%'|format(y['return']*100) }}</td>
@@ -45,7 +45,7 @@ file starts from its first close), the same base the "Compare years" chart uses.
 
 <h2>Strategy decisions at the {{ d.asof }} close</h2>
 {% call ui.alert("warning") %}<span class="small">Research output from unvalidated strategies — not a recommendation.</span>{% endcall %}
-{% call ui.table(["Strategy", "Decision", ("Strength", "num"), "Why"]) %}
+{% call ui.table(["Strategy", ("Decision", "key"), ("Strength", "num"), ("Why", "wide")]) %}
   {% for x in d.decisions %}
     <tr><td>{{ x.strategy }}</td><td class="{{ x.direction }}">{{ x.direction }}</td>
       <td class="num">{{ '%.2f'|format(x.strength) }}</td><td class="muted small">{{ x.reasons|join(', ') }}</td></tr>
@@ -79,7 +79,7 @@ Probabilities come from resampling this symbol's own past returns (no drift assu
 
 <h2>Corporate actions</h2>
 {% if d.corporate_actions %}
-{% call ui.table(["Ex-date", "Type", ("Detail", "num")]) %}
+{% call ui.table(["Ex-date", "Type", ("Detail", "num key")]) %}
   {% for c in d.corporate_actions %}
     <tr><td>{{ c.ex_date.date() }}</td><td>{{ c.type }}</td>
       <td class="num">{% if c.type == 'split' %}{{ '%g'|format(c.ratio) }}:1{% else %}{{ '%.4f'|format(c.amount_raw) }} / share{% endif %}</td></tr>
