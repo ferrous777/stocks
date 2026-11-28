@@ -253,6 +253,18 @@ def run_tick(db: Database, fetcher: ChartFetcher, settings: Settings, *, pause: 
         step("paper", pdue, paper, summarize=lambda p: {"accounts": len(p["accounts"]),
                                                         "created": p["paper_accounts"]["created"],
                                                         "failed": p["paper_accounts"]["failed"]})
+
+        # 7. recommendation scoring (never blocks the trading pipeline)
+        def score(_mode):
+            from . import scoring
+            try:
+                return scoring.run(db, now)
+            except Exception as e:
+                return {"status": "failed", "error": f"{type(e).__name__}: {e}"}
+        step("scoring", (True, "checks every tick for new decisions, due rewards and closed paper orders"), score,
+             summarize=lambda s: s if s.get("status") == "failed" else
+             {"logged": s["logged"]["logged"], "resolved": s["resolved"]["resolved"], "marked": s["marked"]["marked"],
+              "paper": s["paper"]["scored"]})
         return results
 
     return jobs.start_job(db, "tick", work, run_in_thread=run_in_thread)

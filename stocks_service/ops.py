@@ -38,6 +38,8 @@ STEPS: dict[str, str] = {
     "alerts": "protective alerts every tick (timeouts, missing prices); order tickets once per new data "
               "session or rebuilt outlook",
     "paper": "when a paper account is behind the latest data session, or the outlook was rebuilt",
+    "scoring": "every tick: logs each new outlook's recommendations, joins 1/3/6-month rewards that came due, "
+               "marks open ones to market and scores closed paper orders (work only when something is new)",
 }
 
 
