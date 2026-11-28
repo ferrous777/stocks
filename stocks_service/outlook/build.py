@@ -76,6 +76,59 @@ def run_calibration(db: Database, *, now: dt.datetime, log=None, symbols: list[s
     return doc
 
 
+def _row_order(r: dict):
+    """Rated rows first by the learner's score (it drives the ranking, marked unproven until proven);
+    otherwise by expected six-month return. Insufficient rows last."""
+    rt = r.get("rating") or {}
+    rated = rt.get("status") in ("unproven", "proven") and rt.get("score") is not None
+    return (GRADE_ORDER[r["grade"]] == 3 and not rated, 0 if rated else 1,
+            -(rt["score"] if rated else (r.get("exp_return_6m") or -1e9)), r["symbol"], r["side"])
+
+
+def _annotate_learner(db: Database, rows: list[dict], contexts: dict, asof: dt.date):
+    """Attach the learner's rating to every row. A learner failure is reported on the rows and never
+    blocks the outlook (the evidence grade and estimates are unaffected)."""
+    from .. import learner
+    for r in rows:
+        c = contexts.get(r["symbol"])
+        if c is not None and r.get("plan"):
+            c["plans"][r["side"]] = r["plan"]
+            if r.get("exp_excess_6m") is not None:
+                c["estimates"][r["side"]] = {"exp_excess_6m": r["exp_excess_6m"], "p_win": (r.get("estimate") or {}).get("p_win")}
+    for c in contexts.values():
+        c["paper_recent"] = learner._paper_recent(db, c["symbol"], asof.isoformat())
+    try:
+        status = learner.current_status(db)
+        ratings, state = learner.rate_outlook(db, {s: c for s, c in contexts.items() if c["plans"]}, status)
+    except Exception as e:   # never block the outlook; say exactly what failed
+        for r in rows:
+            r["rating"] = {"status": "error", "reason": f"learner unavailable: {type(e).__name__}: {e}"}
+        return None
+    for r in rows:
+        rt = ratings.get(r["symbol"])
+        if rt is None:
+            r["rating"] = {"status": "insufficient", "reason": "no plan for this ticker"}
+            continue
+        r["learned"] = {k: v for k, v in rt.items() if k != "status_overall"}
+        if rt["status"] != "rated":
+            r["rating"] = {"status": "insufficient", "reason": rt["reason"]}
+            continue
+        side = rt["sides"].get(r["side"])
+        if side is None:
+            r["rating"] = {"status": "insufficient", "reason": "no plan for this side"}
+            continue
+        if status == "fallback":
+            r["rating"] = {"status": "fallback", "reason": "the learner was disproven on live data over the last "
+                           "126 sessions, so its ratings are suspended; the evidence grade applies until it re-qualifies"}
+            continue
+        r["rating"] = {"status": status, "grade": side["grade"], "score": side["score"],
+                       "conviction": side["conviction"], "horizons": rt["horizons"],
+                       "learned_pick": rt["action"],
+                       "reasons": [f"{c['label']}: {c['effect']:+.3f}" for c in side["contributions"]],
+                       "learner_version": state["version"] if state else None}
+    return state["_id"] if state else None
+
+
 def build_outlook(db: Database, *, now: dt.datetime, calibration: dict | None = None) -> dict:
     cal = calibration or db.calibrations.find_one(sort=[("created_at", -1), ("_id", -1)])
     if cal is None:
@@ -108,6 +161,7 @@ def build_outlook(db: Database, *, now: dt.datetime, calibration: dict | None = 
 
     rows = []
     feats: dict = {}
+    learn_ctx: dict = {}
     for sym in watched:
         series = uni.get(sym)
         if series is None or not series.sessions:
@@ -118,7 +172,12 @@ def build_outlook(db: Database, *, now: dt.datetime, calibration: dict | None = 
             continue
         view = series.view_at(asof)
         feats[sym] = umpires.features(view)
+        from ..scoring import context_features
+        from ..scoring import LIVE as _LIVE, _doc_id
+        learn_ctx[sym] = {"_id": _doc_id(_LIVE, asof.isoformat(), sym), "symbol": sym, "context": context_features(view), "plans": {},
+                          "estimates": {}}
         decisions = {spec.key: decide(view, spec) for spec in all_specs() if len(view) >= spec.min_bars}
+        learn_ctx[sym]["calls"] = {k: {"direction": d.direction, "strength": d.strength} for k, d in decisions.items()}
         for dec in decisions.values():  # immutable live record; the nightly parity check replays it
             persist_decision(db, dec, source=LIVE, now=now)
         for side in ("long", "short"):
@@ -162,8 +221,10 @@ def build_outlook(db: Database, *, now: dt.datetime, calibration: dict | None = 
             _set_estimate(row, est, cash_6m)
             rows.append(row)
     _annotate_umpires(db, rows, feats, cost.key)
-    rows.sort(key=lambda r: (GRADE_ORDER[r["grade"]] == 3, -(r.get("exp_return_6m") or -1e9), r["symbol"], r["side"]))
+    learner_state = _annotate_learner(db, rows, learn_ctx, asof)
+    rows.sort(key=_row_order)
     doc = {"created_at": now, "version": OUTLOOK_VERSION, "asof": asof.isoformat(), "calibration_id": cal["_id"],
+           "learner_state": learner_state,
            "cost_profile": cost.key, "cost": dataclasses.asdict(cost), "execution_policy": cal["execution_policy"],
            "reference_notional": 10_000.0, "shorts_enabled": shorts_ok, **common, "cash_return_6m": cash_6m, "horizon_end": horizon_end.isoformat(),
            "rows": rows,

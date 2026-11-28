@@ -328,9 +328,20 @@ def log_live_decisions(db: Database, now: dt.datetime, recent_sessions: int = 10
             recommenders["base_rate"] = max(pos, key=pos.get) if pos else "abstain"
             series = cache.get(sym) or cache.setdefault(sym, SymbolSeries.from_db(db, sym))
             ctx = context_features(series.view_at(d)) if series.has_bar(d) else {}
+            estimates = {s: {"exp_excess_6m": rows[s].get("exp_excess_6m"), "p_win": (rows[s].get("estimate") or {}).get("p_win")}
+                         for s in SIDES if rows.get(s) and rows[s].get("exp_excess_6m") is not None}
+            rating = (rows.get("long") or any_row).get("learned") or {}
+            extra = {}
+            if rating.get("status") == "rated":
+                recommenders["learned"] = rating["action"]
+                pred = ((rating.get("sides") or {}).get(rating["action"]) or {}).get("by_horizon", {}).get("21")
+                if pred is not None:
+                    extra["learned_prediction"] = pred
+            from .learner import _paper_recent
             doc = _decision_doc(asof, sym, LIVE, now, close, atr, plans, calls, recommenders, run["cost"], ctx,
-                                run_id=run["_id"], site=site, status_snapshot_at=now,
-                                umpires={s: rows[s].get("umpires") for s in SIDES if rows.get(s)})
+                                run_id=run["_id"], site=site, status_snapshot_at=now, estimates=estimates,
+                                paper_recent=_paper_recent(db, sym, asof),
+                                umpires={s: rows[s].get("umpires") for s in SIDES if rows.get(s)}, **extra)
             ops.append(UpdateOne({"_id": doc["_id"]}, {"$setOnInsert": doc}, upsert=True))
         if ops:
             db.decision_log.bulk_write(ops, ordered=False)
@@ -484,7 +495,10 @@ def score_paper_orders(db: Database, now: dt.datetime) -> dict:
                 "symbol": o["symbol"], "side": o["side"], "asof": o["outlook_asof"], "scored_at": now,
                 "profile": PROFILE.key}
         if o["status"] == "not_filled":
-            db.paper_rewards.insert_one({**base, "result": "not_filled", "excess": 0.0, "reward": 0.0})
+            rs = o.get("resolved_session")
+            db.paper_rewards.insert_one({**base, "result": "not_filled", "excess": 0.0, "reward": 0.0,
+                                         "exit_session": (rs.date().isoformat() if rs else sessions.next_session(
+                                             dt.date.fromisoformat(o["outlook_asof"])).isoformat())})
             scored += 1
             continue
         series = cache.get(o["symbol"]) or cache.setdefault(o["symbol"], SymbolSeries.from_db(db, o["symbol"]))
@@ -499,7 +513,7 @@ def score_paper_orders(db: Database, now: dt.datetime) -> dict:
         u = utility(excess, mae, sigma)
         try:
             db.paper_rewards.insert_one({**base, "result": o["result"], "sessions_held": held, "net_return": net,
-                                         "excess": excess,
+                                         "excess": excess, "exit_session": xs.isoformat(),
                                          "mae": mae, "sigma": sigma, "utility": u, "reward": squash(u)})
             scored += 1
         except DuplicateKeyError:

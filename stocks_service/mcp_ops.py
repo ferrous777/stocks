@@ -403,3 +403,65 @@ def prediction(db: Database, symbol: str) -> dict:
         "Strategy decisions and ATR odds are research output; no strategy is validated yet, so nothing here is a recommendation.",
     ]
     return out
+
+
+# --- learner ratings and the scoreboard ------------------------------------------------------------------
+
+def recommendation(db: Database, symbol: str, side: str, recent: int = 30) -> dict:
+    """Why one ticker/side has its rating, and how this ticker's recent recommendations scored."""
+    from . import learner, scoring
+    from .outlook.build import latest_outlook
+    if side not in ("long", "short"):
+        raise ValueError("side must be long or short")
+    sym = normalize_symbol(symbol)
+    o = latest_outlook(db)
+    if o is None:
+        raise ValueError("no outlook yet")
+    row = next((r for r in o["rows"] if r["symbol"] == sym and r["side"] == side), None)
+    if row is None:
+        raise ValueError(f"{sym} {side} is not in the {o['asof']} outlook (is it on the watch list?)")
+    learned = row.get("learned") or {}
+    detail = (learned.get("sides") or {}).get(side)
+    history = []
+    for d in db.decision_log.find({"symbol": sym}, {"cost": 0}).sort("asof", -1).limit(recent):
+        entry = {"asof": d["asof"], "source": d["source"], "learned_pick": d["recommenders"].get("learned"),
+                 "site_pick": d["recommenders"].get("site")}
+        for h in scoring.HORIZONS:
+            r = (d.get("rewards") or {}).get(str(h)) or {}
+            s = r.get(side) or {}
+            entry[f"reward_{h}"] = s.get("reward") if s.get("status") == "resolved" else None
+        m = ((d.get("mark") or {}).get(side) or {})
+        entry["mark_now"] = m.get("reward")
+        history.append(entry)
+    ev = db.learner_evaluations.find_one(sort=[("created_at", -1)], projection={"_id": 0})
+    return {"symbol": sym, "side": side, "asof": o["asof"], "rating": row.get("rating"),
+            "evidence_grade": row["grade"],
+            "prediction": ({"blended_score": detail["score"], "member_spread": detail["spread"],
+                            "conviction": detail["conviction"], "by_horizon": detail["by_horizon"],
+                            "contributions": detail["contributions"], "horizons_used": learned.get("horizons"),
+                            "learned_pick_for_ticker": learned.get("action")} if detail else None),
+            "learner": {"profile": learner.PROFILE.key, "status": (ev or {}).get("status", "unproven"),
+                        "proof": (ev or {}).get("horizons"), "rule": learner.PROOF},
+            "recent_scores": history,
+            "how_to_read": ("Rewards are in (-1, 1): risk-adjusted excess return over T-bills after costs, "
+                            "minus a drawdown penalty; abstaining scores -1. by_horizon is the predicted reward "
+                            "at 21/63/126 sessions; contributions are each feature's effect on the blended score.")}
+
+
+def scoreboard(db: Database, horizon: int) -> dict:
+    from . import learner, scoring
+    if horizon not in scoring.HORIZONS:
+        raise ValueError(f"horizon must be one of {scoring.HORIZONS}")
+    rows = scoring.ledger(db, str(horizon))
+    live = scoring.ledger(db, str(horizon), source=scoring.LIVE)
+    ev = db.learner_evaluations.find_one(sort=[("created_at", -1)], projection={"_id": 0})
+    state = learner.latest_state(db)
+    proven = [r["recommender"] for r in rows if r["verdict"] == "proven_good"]
+    return {"horizon": horizon, "profile": scoring.PROFILE.key, "all": rows, "live_only": live,
+            "learner": {"status": (ev or {}).get("status", "unproven"), "proof": (ev or {}).get("horizons"),
+                        "version": state["version"] if state else None,
+                        "trained": state["trained"] if state else None,
+                        "strategy_weights": state["weights"] if state else None},
+            "algorithms_sufficient": bool(proven) if rows else None,
+            "note": ("No recommendation source is proven good at this horizon yet; candidate algorithms are "
+                     "listed in docs/algorithms_backlog.md." if rows and not proven else None)}

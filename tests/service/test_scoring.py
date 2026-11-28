@@ -320,3 +320,24 @@ def test_replay_matches_live_eligibility_and_takes_new_strategies(db, world):  #
     for d in db.decision_log.find({"source": "replay"}):
         assert key in d["calls"] and f"signal:{key}" in d["recommenders"]
         assert d["rewards"] == before[d["_id"]]
+
+
+def test_score_endpoints_over_http(db, world):  # noqa: F811
+    from fastapi.testclient import TestClient
+    from stocks_service.api.app import create_app
+    from stocks_service.settings import Settings
+    scoring.log_live_decisions(db, EVENING)
+    db.bars.insert_many(world)
+    scoring.resolve_pending(db, LATER)
+    with TestClient(create_app(Settings(mongo_url="x", api_keys="k"), db=db)) as c:
+        h = {"X-API-Key": "k"}
+        for hz in (21, 63, 126):
+            r = c.get(f"/api/v1/scores/ledger?horizon={hz}", headers=h)
+            assert r.status_code == 200 and r.json()["horizon"] == hz
+        assert any(x["recommender"] == "site" for x in c.get("/api/v1/scores/ledger?horizon=21", headers=h).json()["recommenders"])
+        assert c.get("/api/v1/scores/ledger?horizon=5", headers=h).status_code == 422
+        assert c.get("/api/v1/scores/ledger?horizon=21&source=live", headers=h).status_code == 200
+        rows = c.get("/api/v1/scores/NVDA", headers=h).json()
+        assert rows and rows[0]["symbol"] == "NVDA" and "rewards" in rows[0] and "cost" not in rows[0]
+        assert c.get("/api/v1/scores/ZZZZ", headers=h).status_code == 404
+        assert c.get("/api/v1/scores/ledger?horizon=21").status_code == 401

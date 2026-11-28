@@ -986,10 +986,12 @@ def tuning_results(db: Database = Depends(get_db)):
 # --- recommendation scoring ---------------------------------------------------
 
 @router.get("/scores/ledger")
-def score_ledger(horizon: Literal[21, 63, 126] = Query(...), source: Literal["live", "replay"] | None = None,
-                 db: Database = Depends(get_db)):
+def score_ledger(horizon: int = Query(..., description="21, 63 or 126 sessions"),
+                 source: Literal["live", "replay"] | None = None, db: Database = Depends(get_db)):
     """Accumulated reward of every recommender at a 1/3/6-month retro, with its verdict."""
     from .. import scoring
+    if horizon not in scoring.HORIZONS:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"horizon must be one of {scoring.HORIZONS}")
     return {"profile": scoring.PROFILE.key, "horizon": horizon, "source": source,
             "recommenders": scoring.ledger(db, str(horizon), source=source),
             # actual paper orders, each held to its own exit: a separate population, never mixed in

@@ -31,6 +31,8 @@ Example: `{"agent_id": "chatgpt", "model_id": "unknown", "prompt_version": "v1"}
 | `upload_holdings` | Applied immediately, with no confirmation. Uploads a real account's `positions[{symbol, qty, avg_cost?, institution_price?, institution_price_as_of?, institution_value?}]`, plus whatever the source actually provides: `cash` (core cash only; omit if unknown, which is never treated as zero), `available_to_withdraw`, `as_of` (the institution's timestamp; omit if unknown), `retrieved_at`, `source`, and `account_name` to create the account. See *Uploading from Plaid* below. |
 | `place_paper_order` | DAY limit order for the next session from an outlook row. Needs `idempotency_key` and `rationale`. Rejected after `placeable_until`, above the risk limits, or when the symbol already has an open order or position. |
 | `cancel_order` | Cancel an open order before its session opens. |
+| `get_recommendation` | Why one ticker/side has its rating: blended predicted reward per horizon, conviction, the features that moved it most (with their effect), the learner's proof status, and how this ticker's recent recommendations actually scored. |
+| `get_scoreboard` | Every recommendation source's accumulated reward at 21, 63 or 126 sessions (total, recent, hit rate, abstentions, verdict), paper orders held to exit as a separate population, the learner's status, and each strategy's accumulated weight. |
 | `get_links` | The page catalog, plus links for a symbol (with an optional chart view: `chart_range`, `from_year` or `compare_years`), an account, or an outlook side. |
 
 **Confirmed** tools (the watch-list changes) change data in two steps:
@@ -63,3 +65,17 @@ The agent stays **shadow-only**: it never affects real-account output. That hold
 How the service handles these uploads:
 - **Unknown cash.** While cash is unknown, holdings are still reconciled and valued, but equity is reported as incomplete (`valuation.missing`). An earlier cash figure is shown as `last_reported_cash` (historical), never as current cash. The first upload that does report core cash establishes it.
 - **Delayed trades.** A recorded fill from the last few days that Plaid has not reflected yet makes the difference `pending`, not `open`. It resolves itself once a later upload includes the trade.
+
+## The rating (learner)
+
+Every outlook row carries a `rating` from the recommendation learner (`stocks_service/learner.py`):
+- **Scoring.** `stocks_service/scoring.py` logs each recommendation and later joins risk-adjusted rewards at 21, 63 and 126 sessions. A Vowpal Wabbit model per horizon (16 bootstrap members) learns the reward of long, short and abstain from that context.
+- **Fields.** `rating.grade` is A–D from the conviction (the share of members predicting a positive reward). `rating.conviction` is 0–100, and `rating.reasons` lists the features that moved it.
+- **Ranking.** The outlook is ordered by the rating.
+- **Status.**
+  - `unproven` until a pre-registered test shows the learner beats the equal-weight ensemble on live data.
+  - `proven` once it has.
+  - `fallback` when it was disproven over the last 126 sessions; ratings are suspended.
+  - `insufficient` before it has learned from enough outcomes.
+- **Evidence grade.** The row's `grade` field is unchanged. Paper order rules use it, not the rating.
+

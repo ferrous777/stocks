@@ -39,7 +39,8 @@ STEPS: dict[str, str] = {
               "session or rebuilt outlook",
     "paper": "when a paper account is behind the latest data session, or the outlook was rebuilt",
     "scoring": "every tick: logs each new outlook's recommendations, joins 1/3/6-month rewards that came due, "
-               "marks open ones to market and scores closed paper orders (work only when something is new)",
+               "marks open ones to market, scores closed paper orders, then the learner learns from the new "
+               "rewards and re-runs its proof test (work only when something is new)",
 }
 
 
