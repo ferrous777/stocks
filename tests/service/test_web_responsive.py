@@ -75,4 +75,7 @@ def test_stylesheet_has_the_phone_layout():
     css = (STATIC_DIR / "app.css").read_text()
     assert "container: table / inline-size" in css and "@container table (max-width: 640px)" in css
     assert "env(safe-area-inset-bottom)" in css
-    assert "overflow-wrap: anywhere" not in css.split("---- Table ---")[1]       # the cause of one-letter columns
+    pinned = next(b for b in css.split("}") if "position: sticky" in b and "table--pin-first" in b)
+    assert "min-width: 12ch" in pinned and "ellipsis" not in pinned          # never one letter per line, never cut off
+    cards_head = css.split(".table-wrap--cards thead {", 1)[1].split("}", 1)[0]
+    assert "display: none" not in cards_head and "clip-path: inset(50%)" in cards_head   # headers stay for screen readers

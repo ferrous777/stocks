@@ -264,7 +264,9 @@ code { font: 0.9em var(--font-mono); background: var(--color-surface-muted); pad
   /* Cards. Table semantics survive display changes in current browsers (Safari 17+). */
   .table-wrap--cards { border: 0; background: none; box-shadow: none; overflow: visible; }
   .table-wrap--cards .table, .table-wrap--cards tbody { display: block; }
-  .table-wrap--cards thead { display: none; }
+  /* Headers are hidden visually only, so screen readers keep each cell's column name. */
+  .table-wrap--cards thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%);
+    white-space: nowrap; }
   .table-wrap--cards tbody tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-2) var(--space-3);
     background: var(--color-surface); border: 1px solid var(--color-border); border-radius: var(--radius-md);
     padding: var(--space-3); box-shadow: var(--shadow-sm); }
@@ -290,10 +292,11 @@ code { font: 0.9em var(--font-mono); background: var(--color-surface-muted); pad
   .table-wrap--cards td.empty { grid-column: 1 / -1; text-align: center; font-size: inherit; font-weight: normal; padding: var(--space-3); }
   .table-wrap--cards td .form-inline { flex-wrap: wrap; }
 
-  /* Scrolling tables: a pinned first column that stays readable (never squeezed to one character). */
+  /* Scrolling tables: a pinned first column that stays readable. It wraps long names rather than cutting them
+     off, and min-width keeps it from being squeezed to one character per line. */
   .table-wrap--scroll .table--pin-first th:first-child, .table-wrap--scroll .table--pin-first td:first-child {
     position: sticky; left: 0; z-index: 1; background: var(--color-surface); box-shadow: 1px 0 0 var(--color-border);
-    max-width: 45cqi; overflow: hidden; text-overflow: ellipsis; }
+    min-width: 12ch; max-width: 45cqi; white-space: normal; overflow-wrap: anywhere; }
   .table-wrap--scroll .table--pin-first tbody tr:hover td:first-child { background: var(--color-surface-muted); }
 }
 @container table (max-width: 360px) {
