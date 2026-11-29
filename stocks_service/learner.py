@@ -377,7 +377,12 @@ def rate_outlook(db: Database, contexts: dict[str, dict], status: dict) -> tuple
 
 # --- proof, drift, fallback -----------------------------------------------------------------------------
 
-PROOF = {"baseline": "signal:ensemble@1", "min_sessions": 60, "min_records": 300, "window_disproof": 126}
+PROOF = {"baseline": "signal:ensemble@1", "min_sessions": 60, "min_records": 300, "window_disproof": 126,
+         "disproof_rule": "trailing max(126, 2 x horizon) sessions (the bootstrap needs two blocks of the horizon)"}
+
+
+def disproof_window(h: str) -> int:
+    return max(PROOF["window_disproof"], 2 * int(h))
 
 
 def evaluate(db: Database, now: dt.datetime) -> dict:
@@ -404,11 +409,12 @@ def evaluate(db: Database, now: dt.datetime) -> dict:
                                                  f"{PROOF['min_records']} paired records")
         else:
             v = scoring._verdict(diff, block=int(h))
-            recent = scoring._verdict(diff[-PROOF["window_disproof"]:], block=int(h)) \
-                if len(diff) >= PROOF["window_disproof"] else v
-            res.update(mean=float(diff.mean()), ci=v["ci"],
-                       status="proven" if v["verdict"] == "proven_good"
-                       else "disproven" if recent["verdict"] == "proven_bad" else "unproven")
+            w = disproof_window(h)
+            recent = scoring._verdict(diff[-w:], block=int(h)) if len(diff) >= w else {"verdict": "undetermined", "ci": None}
+            # recent disproof takes precedence: a learner that used to work but is failing now is suspended
+            res.update(mean=float(diff.mean()), ci=v["ci"], recent_ci=recent["ci"], disproof_window=w,
+                       status="disproven" if recent["verdict"] == "proven_bad"
+                       else "proven" if v["verdict"] == "proven_good" else "unproven")
         out[h] = res
     statuses = [r["status"] for r in out.values()]
     overall = ("fallback" if "disproven" in statuses else "proven" if "proven" in statuses else "unproven")
@@ -420,38 +426,47 @@ def evaluate(db: Database, now: dt.datetime) -> dict:
     return doc
 
 
-def detect_drift(db: Database, now: dt.datetime, delta: float = 0.05, threshold: float = 2.0) -> dict:
-    """Page-Hinkley test on the absolute error of the learned rating's 21-session prediction (live)."""
-    errs = []
-    for doc in db.decision_log.find({"source": scoring.LIVE, "rewards.21": {"$exists": True},
-                                     "learned_prediction": {"$exists": True}}).sort("asof", 1):
+def detect_drift(db: Database, now: dt.datetime, delta: float = 0.05, threshold: float = 2.0,
+                 min_n: int = 30) -> dict:
+    """Page-Hinkley test on the absolute error of the learned pick's 21-session prediction (live).
+
+    Incremental: only rewards joined since the last run are consumed (cursor and statistics persist in
+    ``learner_drift``), and the statistics reset after an alarm, so only new evidence can raise another."""
+    st = db.learner_drift.find_one({"_id": "ph21"}) or {"_id": "ph21", "cursor": None, "n": 0, "m": 0.0, "cum": 0.0,
+                                                         "low": 0.0}
+    q = {"source": scoring.LIVE, "rewards.21.resolved_at": {"$exists": True}, "learned_prediction": {"$exists": True}}
+    if st["cursor"] is not None:
+        q["rewards.21.resolved_at"] = {"$gt": st["cursor"]}
+    fired = False
+    seen = 0
+    for doc in db.decision_log.find(q, {"recommenders": 1, "rewards": 1, "learned_prediction": 1, "site": 1}
+                                    ).sort([("rewards.21.resolved_at", 1), ("asof", 1), ("symbol", 1)]):
+        st["cursor"] = doc["rewards"]["21"]["resolved_at"]
         a = doc["recommenders"].get("learned")
         r = scoring.recommender_reward(doc, "learned", "21")
-        if a in scoring.SIDES and r is not None:
-            errs.append(abs(r - doc["learned_prediction"]))
-    if len(errs) < 30:
-        return {"status": "insufficient", "n": len(errs)}
-    m, cum, low = 0.0, 0.0, 0.0
-    fired_at = None
-    for i, e in enumerate(errs, 1):
-        m += (e - m) / i
-        cum += e - m - delta
-        low = min(low, cum)
-        if cum - low > threshold:
-            fired_at = i
-            break
-    if fired_at is None:
-        return {"status": "stable", "n": len(errs)}
-    if not db.learner_events.find_one({"type": "drift", "until": {"$gt": now}}):
-        from . import sessions
-        until = sessions.session_after_n(sessions.exchange_date(now) if sessions.is_session(sessions.exchange_date(now))
-                                         else sessions.next_session(sessions.exchange_date(now)), BOOST_SESSIONS)
-        until_dt = dt.datetime.combine(until, dt.time(23, 59), dt.timezone.utc)
-        db.learner_events.insert_one({"type": "drift", "at": now, "until": until_dt, "n": len(errs),
-                                      "detail": "prediction error rose (Page-Hinkley); new rewards count double"})
-        _notify(db, now, "learner_drift", "Recommendation learner: market drift detected; adapting faster for "
-                                          f"{BOOST_SESSIONS} sessions.", {"until": until.isoformat()})
-    return {"status": "drift", "n": len(errs)}
+        if a not in scoring.SIDES or r is None:
+            continue
+        seen += 1
+        e = abs(r - doc["learned_prediction"])
+        st["n"] += 1
+        st["m"] += (e - st["m"]) / st["n"]
+        st["cum"] += e - st["m"] - delta
+        st["low"] = min(st["low"], st["cum"])
+        if st["n"] >= min_n and st["cum"] - st["low"] > threshold:
+            fired = True
+            st.update(n=0, m=0.0, cum=0.0, low=0.0)      # only new evidence can raise the next alarm
+            from . import sessions
+            today = sessions.exchange_date(now)
+            start = today if sessions.is_session(today) else sessions.next_session(today)
+            until = dt.datetime.combine(sessions.session_after_n(start, BOOST_SESSIONS), dt.time(23, 59), dt.timezone.utc)
+            db.learner_events.insert_one({"type": "drift", "at": now, "until": until,
+                                          "detail": "prediction error rose (Page-Hinkley); new rewards count double"})
+            _notify(db, now, "learner_drift", "Recommendation learner: market drift detected; adapting faster for "
+                                              f"{BOOST_SESSIONS} sessions.", {"until": until.date().isoformat()})
+    db.learner_drift.replace_one({"_id": "ph21"}, st, upsert=True)
+    if fired:
+        return {"status": "drift", "consumed": seen}
+    return {"status": "stable" if st["n"] >= min_n else "insufficient", "consumed": seen, "n": st["n"]}
 
 
 def _notify(db: Database, now: dt.datetime, kind: str, message: str, detail: dict) -> None:

@@ -458,6 +458,7 @@ def scoreboard(db: Database, horizon: int) -> dict:
     state = learner.latest_state(db)
     proven = [r["recommender"] for r in rows if r["verdict"] == "proven_good"]
     return {"horizon": horizon, "profile": scoring.PROFILE.key, "all": rows, "live_only": live,
+            "paper_orders": scoring.paper_ledger(db),     # actual orders, each held to its own exit
             "learner": {"status": (ev or {}).get("status", "unproven"), "proof": (ev or {}).get("horizons"),
                         "version": state["version"] if state else None,
                         "trained": state["trained"] if state else None,

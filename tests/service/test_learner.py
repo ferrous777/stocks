@@ -139,6 +139,22 @@ def test_proof_needs_enough_live_evidence(db):
     assert ev["status"] == "unproven" and all(r["status"] == "unproven" for r in ev["horizons"].values())
 
 
+def test_every_horizon_can_be_disproven(db):
+    _live(db, 300, 5, -0.3, 0.0)
+    ev = learner.evaluate(db, NOW)
+    assert {h: ev["horizons"][h]["status"] for h in learner.HORIZONS} == {h: "disproven" for h in learner.HORIZONS}
+    assert ev["horizons"]["126"]["disproof_window"] == 252 and ev["horizons"]["21"]["disproof_window"] == 126
+
+
+def test_recent_disproof_overrides_an_old_proof(db):
+    _live(db, 600, 5, 0.3, 0.0)                                                  # a long good stretch...
+    _live(db, 260, 5, -0.3, 0.0, start=dt.date(2026, 1, 2) + dt.timedelta(days=600))   # ...then it fails
+    ev = learner.evaluate(db, NOW)
+    h = ev["horizons"]["21"]
+    assert h["ci"][0] > 0 and h["recent_ci"][1] < 0                               # cumulatively good, recently bad
+    assert h["status"] == "disproven" and ev["status"] == "fallback"
+
+
 def test_proven_when_it_beats_the_ensemble_and_fallback_when_it_loses(db):
     _live(db, 300, 5, 0.3, 0.0)
     ev = learner.evaluate(db, NOW)
@@ -152,21 +168,30 @@ def test_proven_when_it_beats_the_ensemble_and_fallback_when_it_loses(db):
     assert db.notifications.find_one({"type": "learner_fallback"})
 
 
-def test_drift_doubles_new_rewards_for_a_while(db):
+def _drift_docs(db, start: int, n: int, err_fn, t0=dt.datetime(2026, 2, 1, tzinfo=UTC)):
     docs = []
-    for i in range(80):
+    for i in range(start, start + n):
         asof = (dt.date(2026, 1, 1) + dt.timedelta(days=i)).isoformat()
-        err = 0.05 if i < 40 else 0.9                                         # predictions go badly wrong
         docs.append({"_id": f"{asof}:Z", "asof": asof, "symbol": "Z", "source": "live",
                      "recommenders": {"learned": "long"}, "learned_prediction": 0.1,
-                     "rewards": {"21": {"long": {"status": "resolved", "reward": 0.1 + err}}}, "pending": []})
+                     "rewards": {"21": {"long": {"status": "resolved", "reward": 0.1 + err_fn(i)},
+                                        "resolved_at": t0 + dt.timedelta(hours=i)}}, "pending": []})
     db.decision_log.insert_many(docs)
+
+
+def test_drift_doubles_new_rewards_and_needs_new_evidence_to_fire_again(db):
+    _drift_docs(db, 0, 80, lambda i: 0.05 if i < 40 else 0.9)                 # predictions go badly wrong
     out = learner.detect_drift(db, NOW)
     assert out["status"] == "drift"
     ev = db.learner_events.find_one({"type": "drift"})
     assert ev and ev["until"] > NOW and learner._boost(db, NOW) == 2.0
     assert learner._boost(db, ev["until"] + dt.timedelta(minutes=1)) == 1.0
-    assert learner.detect_drift(db, NOW)["status"] == "drift" and db.learner_events.count_documents({}) == 1
+    later = ev["until"] + dt.timedelta(days=1)                                   # boost expired, no new rewards
+    assert learner.detect_drift(db, later)["consumed"] == 0
+    assert db.learner_events.count_documents({}) == 1                            # the same evidence never re-fires
+    _drift_docs(db, 200, 40, lambda i: 0.05)                                     # new, accurate evidence: stable
+    assert learner.detect_drift(db, later)["status"] in ("stable", "insufficient")
+    assert db.learner_events.count_documents({}) == 1
 
 
 # --- end to end on real data ---------------------------------------------------------------------------
@@ -212,7 +237,7 @@ def test_outlook_rows_carry_ratings_end_to_end(db, world, monkeypatch):  # noqa:
         rec = call("get_recommendation", symbol=rated[0]["symbol"], side=rated[0]["side"])
         assert rec["prediction"]["contributions"] and rec["learner"]["status"] == "unproven"
         board = call("get_scoreboard", horizon=21)
-        assert board["all"] and board["learner"]["trained"]["21"] >= 100
+        assert board["all"] and board["learner"]["trained"]["21"] >= 100 and "paper_orders" in board
         # the website shows the rating that now orders the rows, marked unproven
         c.post("/login", data={"password": "pw"})
         page = c.get("/outlook").text
@@ -228,6 +253,49 @@ def test_a_learner_failure_never_blocks_the_outlook(db, world, monkeypatch):  # 
     o = build.build_outlook(db, now=EVENING + dt.timedelta(minutes=5))
     assert o["rows"] and all(r["rating"]["status"] == "error" and "model store unreachable" in r["rating"]["reason"]
                              for r in o["rows"])
+
+
+def test_a_cached_outlook_follows_the_current_learner_status(db, world, monkeypatch):  # noqa: F811
+    scoring.replay(db, start=dt.date(2023, 1, 3), end=None, now=EVENING, log=None, symbols=["NVDA", "SPY"])
+    monkeypatch.setattr(learner, "MIN_TRAIN", 100)
+    learner.update(db, EVENING)
+    built = build.build_outlook(db, now=EVENING + dt.timedelta(minutes=5))
+    assert any(r["rating"]["status"] == "unproven" for r in built["rows"])
+    served = build.latest_outlook(db)
+    assert isinstance(served["learner_state"], str)                                 # JSON-safe
+    json.dumps(served, default=str)
+    with TestClient(create_app(_settings(), db=db)) as c:
+        assert c.get("/api/v1/outlook", headers={"X-API-Key": "k"}).status_code == 200
+    db.learner_evaluations.insert_one({"created_at": EVENING + dt.timedelta(hours=1), "status": "fallback", "horizons": {}})
+    served = build.latest_outlook(db)                                              # same cached build, no rebuild
+    assert {r["rating"]["status"] for r in served["rows"] if r.get("plan")} == {"fallback"}
+    stored = db.outlook_runs.find_one({"_id": built["_id"]})
+    assert any(r["rating"]["status"] == "unproven" for r in stored["rows"])        # the immutable record is kept
+    db.learner_evaluations.insert_one({"created_at": EVENING + dt.timedelta(hours=2), "status": "proven", "horizons": {}})
+    assert any(r["rating"]["status"] == "proven" for r in build.latest_outlook(db)["rows"])
+
+
+def test_the_log_keeps_the_inputs_the_learner_actually_saw(db, world, monkeypatch):  # noqa: F811
+    scoring.replay(db, start=dt.date(2023, 1, 3), end=None, now=EVENING, log=None, symbols=["NVDA", "SPY"])
+    monkeypatch.setattr(learner, "MIN_TRAIN", 100)
+    learner.update(db, EVENING)
+    built = build.build_outlook(db, now=EVENING + dt.timedelta(minutes=5))
+    for v in db.strategy_versions.find():                                          # a pause between build and logging
+        db.strategy_versions.update_one({"_id": v["_id"]}, {"$set": {"status": "paused"}})
+    scoring.log_live_decisions(db, EVENING + dt.timedelta(minutes=6))
+    for sym, inp in built["learner_inputs"].items():
+        doc = db.decision_log.find_one({"source": "live", "symbol": sym})
+        if doc:
+            assert doc["estimates"] == (inp["estimates"] or {}) and doc["context"] == inp["context"]
+            assert doc["paper_recent"] == inp["paper_recent"]
+
+
+def test_a_paper_lookup_failure_never_blocks_the_outlook(db, world, monkeypatch):  # noqa: F811
+    def boom(*a, **k):
+        raise RuntimeError("paper rewards unreachable")
+    monkeypatch.setattr(learner, "_paper_recent", boom)
+    o = build.build_outlook(db, now=EVENING + dt.timedelta(minutes=5))
+    assert o["rows"] and all(r["rating"]["status"] == "error" for r in o["rows"])
 
 
 def test_fallback_suspends_ratings_in_the_outlook(db, world, monkeypatch):  # noqa: F811

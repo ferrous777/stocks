@@ -95,9 +95,9 @@ def _annotate_learner(db: Database, rows: list[dict], contexts: dict, asof: dt.d
             c["plans"][r["side"]] = r["plan"]
             if r.get("exp_excess_6m") is not None:
                 c["estimates"][r["side"]] = {"exp_excess_6m": r["exp_excess_6m"], "p_win": (r.get("estimate") or {}).get("p_win")}
-    for c in contexts.values():
-        c["paper_recent"] = learner._paper_recent(db, c["symbol"], asof.isoformat())
     try:
+        for c in contexts.values():
+            c["paper_recent"] = learner._paper_recent(db, c["symbol"], asof.isoformat())
         status = learner.current_status(db)
         ratings, state = learner.rate_outlook(db, {s: c for s, c in contexts.items() if c["plans"]}, status)
     except Exception as e:   # never block the outlook; say exactly what failed
@@ -222,9 +222,13 @@ def build_outlook(db: Database, *, now: dt.datetime, calibration: dict | None = 
             rows.append(row)
     _annotate_umpires(db, rows, feats, cost.key)
     learner_state = _annotate_learner(db, rows, learn_ctx, asof)
+    # The learner's exact inputs, kept with the build: the decision log copies them, so training later
+    # sees the same features the published prediction used (even if a strategy is paused in between).
+    learner_inputs = {s: {k: c.get(k) for k in ("calls", "context", "estimates", "paper_recent")}
+                      for s, c in learn_ctx.items()}
     rows.sort(key=_row_order)
     doc = {"created_at": now, "version": OUTLOOK_VERSION, "asof": asof.isoformat(), "calibration_id": cal["_id"],
-           "learner_state": learner_state,
+           "learner_state": learner_state, "learner_inputs": learner_inputs,
            "cost_profile": cost.key, "cost": dataclasses.asdict(cost), "execution_policy": cal["execution_policy"],
            "reference_notional": 10_000.0, "shorts_enabled": shorts_ok, **common, "cash_return_6m": cash_6m, "horizon_end": horizon_end.isoformat(),
            "rows": rows,
@@ -304,7 +308,33 @@ def latest_outlook(db: Database) -> dict | None:
     if doc:
         doc["run_id"] = str(doc.pop("_id"))   # immutable id of exactly this outlook build
         doc["calibration_id"] = str(doc["calibration_id"])
+        if doc.get("learner_state") is not None:
+            doc["learner_state"] = str(doc["learner_state"])
         apply_current_status(doc, {v["_id"]: v.get("status") for v in db.strategy_versions.find({}, {"status": 1})})
+        apply_learner_status(doc, db)
+    return doc
+
+
+def apply_learner_status(doc: dict, db: Database) -> dict:
+    """Serve ratings with the learner's *current* status: an outlook built before the learner was
+    disproven shows its ratings as suspended (fallback) and is ordered without them; one built while
+    unproven shows "proven" once the proof passes. The stored prediction (``learned``) is never changed,
+    so proof tracking still compares what was actually predicted."""
+    from .. import learner
+    status = learner.current_status(db)
+    changed = False
+    for r in doc["rows"]:
+        rt = r.get("rating") or {}
+        if rt.get("status") not in ("unproven", "proven", "fallback"):
+            continue
+        if status == "fallback" and rt["status"] != "fallback":
+            r["rating"] = {"status": "fallback", "reason": "the learner was disproven on live data, so its ratings "
+                           "are suspended; the evidence grade applies until it re-qualifies"}
+            changed = True
+        elif status in ("unproven", "proven") and rt["status"] in ("unproven", "proven") and rt["status"] != status:
+            r["rating"] = {**rt, "status": status}
+    if changed:
+        doc["rows"].sort(key=_row_order)
     return doc
 
 

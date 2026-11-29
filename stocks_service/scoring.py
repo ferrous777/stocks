@@ -301,7 +301,8 @@ def log_live_decisions(db: Database, now: dt.datetime, recent_sessions: int = 10
     for asof in sorted(runs)[-recent_sessions:]:
         meta = runs[asof]
         have = set(db.decision_log.distinct("symbol", {"asof": asof, "source": LIVE}))
-        run = db.outlook_runs.find_one({"_id": meta["_id"]}, {"rows": 1, "cost": 1, "asof": 1, "cash_return_6m": 1})
+        run = db.outlook_runs.find_one({"_id": meta["_id"]}, {"rows": 1, "cost": 1, "asof": 1, "cash_return_6m": 1,
+                                                              "learner_inputs": 1})
         run = apply_current_status(run, statuses)
         d = dt.date.fromisoformat(asof)
         by_symbol: dict = {}
@@ -328,8 +329,14 @@ def log_live_decisions(db: Database, now: dt.datetime, recent_sessions: int = 10
             recommenders["base_rate"] = max(pos, key=pos.get) if pos else "abstain"
             series = cache.get(sym) or cache.setdefault(sym, SymbolSeries.from_db(db, sym))
             ctx = context_features(series.view_at(d)) if series.has_bar(d) else {}
-            estimates = {s: {"exp_excess_6m": rows[s].get("exp_excess_6m"), "p_win": (rows[s].get("estimate") or {}).get("p_win")}
-                         for s in SIDES if rows.get(s) and rows[s].get("exp_excess_6m") is not None}
+            inputs = (run.get("learner_inputs") or {}).get(sym)
+            if inputs:   # exactly what the learner saw when it rated this build (see build_outlook)
+                estimates = inputs.get("estimates") or {}
+                ctx = inputs.get("context") or ctx
+            else:        # builds from before learner inputs were stored
+                estimates = {s: {"exp_excess_6m": rows[s].get("exp_excess_6m"),
+                                 "p_win": (rows[s].get("estimate") or {}).get("p_win")}
+                             for s in SIDES if rows.get(s) and rows[s].get("exp_excess_6m") is not None}
             rating = (rows.get("long") or any_row).get("learned") or {}
             extra = {}
             if rating.get("status") == "rated":
@@ -340,7 +347,7 @@ def log_live_decisions(db: Database, now: dt.datetime, recent_sessions: int = 10
             from .learner import _paper_recent
             doc = _decision_doc(asof, sym, LIVE, now, close, atr, plans, calls, recommenders, run["cost"], ctx,
                                 run_id=run["_id"], site=site, status_snapshot_at=now, estimates=estimates,
-                                paper_recent=_paper_recent(db, sym, asof),
+                                paper_recent=(inputs["paper_recent"] if inputs else _paper_recent(db, sym, asof)),
                                 umpires={s: rows[s].get("umpires") for s in SIDES if rows.get(s)}, **extra)
             ops.append(UpdateOne({"_id": doc["_id"]}, {"$setOnInsert": doc}, upsert=True))
         if ops:
