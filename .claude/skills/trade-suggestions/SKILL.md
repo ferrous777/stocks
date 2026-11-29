@@ -52,7 +52,10 @@ doesn't block, and record the failure verbatim.
    - the outlook, both sides, every grade including insufficient (`min_grade="insufficient"`), with no
      return filter;
    - `paper-agent`'s account, orders, transactions and performance, plus the matching baseline comparison;
-   - predictions for the strongest long and short, every proposed order and every material rejection.
+   - predictions for the strongest long and short, every proposed order and every material rejection;
+   - each row's learner `rating` (grade, conviction, status), `get_scoreboard` at 21, 63 and 126
+     sessions, and `get_recommendation` for the strongest long and short. Report an `unproven` rating as
+     research, and say where news, events and the market context agree or disagree with it.
 
    Check that `last_session_executed` has reached the outlook `asof` and that the account isn't stalled.
    The native horizon is **126 sessions**; never relabel it as six months.
@@ -130,7 +133,8 @@ denominator, and target profit is not expected return. Never round a target retu
 Planned stop loss is not maximum loss.
 
 A candidate qualifies only with:
-- grade A, B or C (insufficient fails);
+- evidence grade A, B or C (the row's `grade`; insufficient fails). The learner's `rating` does not
+  change this rule;
 - a current written hypothesis;
 - a complete server plan;
 - a fresh `placeable_until`;

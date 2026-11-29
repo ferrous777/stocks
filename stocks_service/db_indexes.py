@@ -139,6 +139,16 @@ INDEXES: dict[str, list[IndexModel]] = {
     ],
     "paper_rewards": [
         IndexModel([("recommender", ASCENDING), ("asof", ASCENDING)], name="recommender_asof"),
+        IndexModel([("symbol", ASCENDING), ("exit_session", ASCENDING)], name="symbol_exit"),
+    ],
+    "learner_states": [
+        IndexModel([("profile", ASCENDING), ("version", DESCENDING)], name="profile_version", unique=True),
+    ],
+    "learner_evaluations": [
+        IndexModel([("created_at", DESCENDING)], name="created_at"),
+    ],
+    "learner_events": [
+        IndexModel([("type", ASCENDING), ("until", DESCENDING)], name="type_until"),
     ],
     "job_locks": [
         IndexModel([("expires_at", ASCENDING)], name="ttl_expires_at", expireAfterSeconds=0),

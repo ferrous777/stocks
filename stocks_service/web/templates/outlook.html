@@ -32,13 +32,17 @@ profile (<code>POST /api/v1/cost-profiles</code>) and a calibration run (<code>P
                    ("/outlook?side=short", "Short", side == "short")], label="Side") }}
 </div>
 
-{% call ui.table(["Symbol", "Side", "Grade", ("Exp. 6-mo return", "num key"), ("vs T-bills", "num"), ("10th / 90th pct", "num"),
+{% call ui.table(["Symbol", "Side", ("Rating", "key", "The learner's rating: grade from its conviction that this side beats T-bills after costs, learned from how past recommendations actually scored. Unproven until it beats the equal-weight ensemble on live data."), "Evidence", ("Exp. 6-mo return", "num"), ("vs T-bills", "num"), ("10th / 90th pct", "num"),
                   ("P(win)", "num"), ("Target / stop / timeout / no fill", "num"), ("Entry limit", "num"), ("Stop", "num"),
                   ("Target", "num"), ("n", "num"), "Umpire", "Signals today"], pin_first=True) %}
   {% for r in o.rows %}{% set e = r.estimate %}
   <tr>
     <td><a href="/symbol/{{ r.symbol }}">{{ r.symbol }}</a></td>
     <td class="{{ r.side }}">{{ r.side }}</td>
+    {% set rt = r.rating or {} %}
+    <td>{% if rt.status in ('unproven', 'proven') %}{{ ui.badge(rt.grade ~ ' · ' ~ rt.conviction, 'positive' if rt.grade in ('A', 'B') else 'negative' if rt.grade == 'D' else None, rt.reasons|join('\n')) }}
+      <span class="small {{ 'muted' if rt.status == 'unproven' else 'pos' }}">{{ rt.status }}</span>
+      {%- else %}<span class="small muted" title="{{ rt.reason }}">{{ rt.status or '—' }}</span>{% endif %}</td>
     <td>{{ ui.badge(r.grade, 'positive' if r.grade in ('A','B') else None, r.source ~ (('\n' ~ r.reasons|join('\n')) if r.reasons else '')) }}</td>
     {% if r.exp_return_6m is defined and r.exp_return_6m is not none %}
     <td class="num {{ 'pos' if r.exp_return_6m > o.cash_return_6m else 'neg' }}">{{ '%+.1f%%'|format(r.exp_return_6m*100) }}</td>

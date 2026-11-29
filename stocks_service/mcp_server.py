@@ -30,7 +30,9 @@ Example: {"agent_id": "chatgpt", "model_id": "unknown", "prompt_version": "v1"}
 
 2. READING (safe, changes nothing)
   get_prediction    everything about one ticker: outlook, strategy signals, levels, recent returns
-  get_outlook       the six-month outlook for every watched ticker, best expected return first
+  get_outlook       the six-month outlook for every watched ticker, ranked by the learner's rating
+  get_recommendation why one ticker/side has its rating: what pushed it up or down, and its record
+  get_scoreboard    how every recommendation source has actually scored at 1, 3 and 6 months
   get_watchlist     the tickers being tracked
   list_accounts     real accounts and all paper accounts (best return first)
   get_account       one account's cash and positions
@@ -73,7 +75,17 @@ when seeing the chart or table would help.
 Grades: A = signal from a validated strategy; B = calibrated signal, strategy not validated;
 C = this ticker's own history only (a base rate, not a forecast); insufficient = no estimate.
 Only grade A rows (validated: true) come from a validated strategy; present every other row as
-research, not as a recommendation."""
+research, not as a recommendation.
+
+7. THE RATING (the statistical view, so you do not have to work out the statistics)
+Each row has a "rating": a learner that scores every recommendation against what the market then did
+(1, 3 and 6 months later, risk-adjusted, after costs) and keeps re-weighting the strategies from those
+results. rating.grade (A-D) and rating.conviction (0-100) summarise it; rating.reasons say what moved
+it. rating.status is "unproven" until it has beaten the plain equal-weight ensemble on live data with
+statistical confidence -- say so when you use an unproven rating. "fallback" means it was disproven
+and is suspended; "insufficient" means it has not learned enough yet.
+Your job is the part the numbers cannot see: match the ratings against news, rumours, earnings,
+macro events and the overall market, and tell the user where they agree and where they disagree."""
 
 
 AgentId = Annotated[str, Field(description='Stable name of the calling client or agent, e.g. "chatgpt".')]
@@ -243,7 +255,8 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
     @mcp.tool()
     def get_outlook(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, ctx: Context, side: str | None = None,
                     min_grade: str = "C", limit: int = 50) -> dict:
-        """Latest six-month outlook rows (best expected return first), with each row's plan and grade."""
+        """Latest six-month outlook rows ranked by the learner's rating, with each row's plan, evidence grade
+        and rating (grade A-D, conviction 0-100, status unproven/proven/fallback/insufficient, reasons)."""
         from .outlook.build import GRADE_ORDER, latest_outlook
         idn = ident(agent_id, model_id, prompt_version)
 
@@ -254,7 +267,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
             rows = [r for r in o["rows"] if (side is None or r["side"] == side)
                     and GRADE_ORDER[r["grade"]] <= GRADE_ORDER.get(min_grade, 3)][: max(1, min(limit, 200))]
             keep = ("symbol", "side", "grade", "source", "plan", "exp_return_6m", "exp_excess_6m", "p10_return_6m",
-                    "p90_return_6m", "signals", "reasons")
+                    "p90_return_6m", "signals", "reasons", "rating")
             res = _clean({"asof": o["asof"], "run_id": o["run_id"], "placeable_until": o.get("placeable_until"),
                           "cash_return_6m": o["cash_return_6m"], "cost_profile": o["cost_profile"],
                           "cost": o.get("cost"),   # the profile's values the outlook was built with
@@ -284,6 +297,36 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
             return res, {"symbol": sym, "outlook_asof": (res.get("outlook") or {}).get("asof")}
 
         return audited("get_prediction", idn, {"symbol": symbol}, run)
+
+    @mcp.tool()
+    def get_recommendation(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str,
+                           side: str, ctx: Context) -> dict:
+        """Why one ticker/side has its current rating: the learner's blended predicted reward per horizon,
+        conviction, the features that moved it most (with their effect), the learner's proof status, and
+        how this ticker's recent recommendations actually scored."""
+        idn = ident(agent_id, model_id, prompt_version)
+
+        def run():
+            res = mcp_ops.recommendation(get_db(), symbol, side)
+            res["links"] = {"chart": url(ctx, L.symbol(res["symbol"])), "outlook": url(ctx, L.outlook(side))}
+            res = _clean(res)
+            return res, {"symbol": res["symbol"], "side": side}
+
+        return audited("get_recommendation", idn, {"symbol": symbol, "side": side}, run)
+
+    @mcp.tool()
+    def get_scoreboard(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, ctx: Context,
+                       horizon: int = 21) -> dict:
+        """How every recommendation source has scored against the market at one horizon (21, 63 or 126
+        sessions): total and recent reward, hit rate, abstentions and a verdict (proven good / proven bad /
+        undetermined); the learner's status per horizon; and each strategy's accumulated weight."""
+        idn = ident(agent_id, model_id, prompt_version)
+
+        def run():
+            res = _clean(mcp_ops.scoreboard(get_db(), horizon))
+            return res, {"horizon": horizon, "status": res["learner"]["status"]}
+
+        return audited("get_scoreboard", idn, {"horizon": horizon}, run)
 
     # --- watch list ------------------------------------------------------------------------------
 
