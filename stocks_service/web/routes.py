@@ -249,6 +249,35 @@ def ops_schedule_form(request: Request, step: str = Form(...), mode: str = Form(
     return RedirectResponse("/ops?saved=" + step, status_code=303)
 
 
+@router.get("/performance", response_class=HTMLResponse, dependencies=[Depends(require_login)])
+def performance_page(request: Request, h: str = "21", source: str | None = None, db: Database = Depends(get_db)):
+    """How every recommendation source has scored against the market, and the learner's status."""
+    from . import perf
+    return _render(request, "performance.html", **perf.performance(db, h, source if source in ("live", "replay") else None))
+
+
+@router.get("/performance/report.md", response_class=PlainTextResponse, dependencies=[Depends(require_login)])
+def performance_report(kind: str | None = None, db: Database = Depends(get_db)):
+    from .. import reports
+    md = reports.latest_markdown(db, kind if kind in ("daily", "weekly") else None)
+    if md is None:
+        raise HTTPException(404, "No performance report yet: the first is written after the next data session's scoring.")
+    return md
+
+
+@router.get("/recommendation/{asof}/{symbol}/{side}", response_class=HTMLResponse, dependencies=[Depends(require_login)])
+def recommendation_page(request: Request, asof: str, symbol: str, side: str, db: Database = Depends(get_db)):
+    """Why one outlook row has its rating, and how that conclusion was reached."""
+    import re
+    from . import perf
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", asof) or not re.fullmatch(SYMBOL_PATTERN, symbol):
+        raise HTTPException(404, "Unknown recommendation")
+    d = perf.recommendation(db, asof, symbol, side)
+    if d is None:
+        raise HTTPException(404, f"No {side} recommendation for {symbol} in the {asof} outlook")
+    return _render(request, "recommendation.html", **d)
+
+
 @router.get("/outlook", response_class=HTMLResponse, dependencies=[Depends(require_login)])
 def outlook(request: Request, side: str | None = None, db: Database = Depends(get_db)):
     return _render(request, "outlook.html", **data.outlook_status(db, side))

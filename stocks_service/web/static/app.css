@@ -339,3 +339,23 @@ code { font: 0.9em var(--font-mono); background: var(--color-surface-muted); pad
   .tabbar__sheet .nav__link { width: 100%; min-height: 44px; font: inherit; font-weight: var(--weight-medium);
     border: 0; background: none; cursor: pointer; text-align: left; }
 }
+
+/* ---- Server-rendered SVG charts (Performance, recommendation detail) ------------------------------ */
+.svg-chart { margin: var(--space-2) 0 var(--space-3); overflow-x: auto; }   /* phones: a readable minimum width, scrolled inside its frame */
+.chart-hover circle { fill: transparent; stroke: none; }
+.chart-hover circle:hover { fill: var(--color-text-muted); fill-opacity: 0.25; }
+.chart-zero-solid { stroke: var(--color-text-muted); stroke-width: 1; }
+.chart-axis-label, .chart-value { fill: var(--color-text); font-size: 12px; font-variant-numeric: tabular-nums; }
+.chart-value { fill: var(--color-text-muted); }
+.bar--pos { fill: var(--color-positive); } .bar--neg { fill: var(--color-negative); }
+.legend-row { display: flex; flex-wrap: wrap; gap: var(--space-1) var(--space-4); font-size: var(--text-sm); color: var(--color-text-muted); }
+.legend-item { display: inline-flex; align-items: center; gap: 6px; }
+/* Ticker x session heatmap: diverging, neutral midpoint; the tone and size of the cell carry the value. */
+.heatmap { display: grid; gap: 2px; font-size: var(--text-xs); align-items: center; overflow-x: auto; }
+.heatmap__sym { font-weight: var(--weight-semibold); padding-right: var(--space-2); position: sticky; left: 0;
+  background: var(--color-bg); }
+.heatmap__cell { height: 18px; border-radius: 3px; background: var(--color-surface-muted); min-width: 10px; }
+.heatmap__cell--pos { background: color-mix(in oklab, var(--color-positive) var(--pct), var(--color-surface-muted)); }
+.heatmap__cell--neg { background: color-mix(in oklab, var(--color-negative) var(--pct), var(--color-surface-muted)); }
+.heatmap__cell--none { background: transparent; border: 1px dashed var(--color-border); }
+.rating-link { text-decoration: none; }

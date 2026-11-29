@@ -260,6 +260,11 @@ def run_tick(db: Database, fetcher: ChartFetcher, settings: Settings, *, pause: 
             try:
                 out = scoring.run(db, now)
                 out["learner"] = learner.run(db, now)   # learn from the rewards just joined; re-test the proof
+                from . import reports
+                try:     # a report failure must not mark the scoring and learning that succeeded as failed
+                    out["reports"] = reports.run(db, now, _data_session(db))   # daily / weekly, once each
+                except Exception as e:
+                    out["reports"] = {"status": "failed", "error": f"{type(e).__name__}: {e}"}
                 return out
             except Exception as e:
                 return {"status": "failed", "error": f"{type(e).__name__}: {e}"}
@@ -267,7 +272,7 @@ def run_tick(db: Database, fetcher: ChartFetcher, settings: Settings, *, pause: 
              summarize=lambda s: s if s.get("status") == "failed" else
              {"logged": s["logged"]["logged"], "resolved": s["resolved"]["resolved"], "marked": s["marked"]["marked"],
               "paper": s["paper"]["scored"], "learned": s["learner"]["update"]["learned"],
-              "learner": s["learner"]["evaluation"]})
+              "learner": s["learner"]["evaluation"], "reports": s["reports"]})
         return results
 
     return jobs.start_job(db, "tick", work, run_in_thread=run_in_thread)

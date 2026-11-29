@@ -1,0 +1,100 @@
+{% extends "base.html" %}
+{% import "components.html" as ui %}
+{% block title %}Performance · Stocks{% endblock %}
+{% block content %}
+{% call ui.page_header("Performance") %}How every recommendation source has scored against what the market then did — 1, 3 and 6 months
+later, risk-adjusted, after costs — and whether the learner that re-weights them has proven itself.{% endcall %}
+
+{% set tone = {"proven": "positive", "fallback": "negative"}.get(status) %}
+<div class="stats">
+  {{ ui.stat("Learner", status, hint=("beats the equal-weight ensemble on live data" if status == "proven" else
+     "disproven on live data; ratings suspended" if status == "fallback" else
+     "has not yet beaten the equal-weight ensemble on live data"), tone=("pos" if status == "proven" else "neg" if status == "fallback" else None)) }}
+  {{ ui.stat("Learned from", trained.get("21", 0) ~ " / " ~ trained.get("63", 0) ~ " / " ~ trained.get("126", 0),
+             hint="decisions at 21 / 63 / 126 sessions; ratings need " ~ min_train ~ " per horizon") }}
+  {{ ui.stat("Logged", counts.live ~ " live", hint=counts.replay ~ " replayed (before the holdout)") }}
+  {{ ui.stat("Algorithms", "sufficient" if sufficient else "not proven yet" if sufficient is not none else "—",
+             hint=("at least one source is proven good" if sufficient else "see the backlog of candidates" if sufficient is not none else "no rewards resolved yet")) }}
+</div>
+{% if sufficient == false %}{% call ui.alert("warning", "No recommendation source is proven good at this horizon yet.") %}
+  Candidate algorithms and how they are admitted are listed in <code>docs/algorithms_backlog.md</code>.{% endcall %}{% endif %}
+
+<div class="cluster my-3">
+  <span class="small muted">Horizon</span>
+  {{ ui.segmented([("/performance?h=21" ~ ("&source=" ~ source if source else ""), "1 month", horizon == "21"),
+                   ("/performance?h=63" ~ ("&source=" ~ source if source else ""), "3 months", horizon == "63"),
+                   ("/performance?h=126" ~ ("&source=" ~ source if source else ""), "6 months", horizon == "126")], label="Horizon") }}
+  <span class="small muted">Data</span>
+  {{ ui.segmented([("/performance?h=" ~ horizon, "All", not source), ("/performance?h=" ~ horizon ~ "&source=live", "Live", source == "live"),
+                   ("/performance?h=" ~ horizon ~ "&source=replay", "Replayed", source == "replay")], label="Data") }}
+</div>
+
+<h2>Accumulated score over time</h2>
+{% if chart %}{{ ui.line_svg(chart, "Cumulative reward per session at " ~ horizon ~ " sessions: learner, equal-weight ensemble, site's pick") }}
+<p class="muted small prose">Each line adds up the source's mean reward per session (rewards are in (−1, 1); abstaining is −1). A
+line that keeps rising is a source whose recommendations keep paying; the learner must climb above the ensemble on live data to be proven.</p>
+{% else %}<p class="muted">No resolved rewards for these sources at this horizon yet.</p>{% endif %}
+
+<h2>Learner vs the equal-weight ensemble (proof test)</h2>
+{% call ui.table(["Horizon", ("Status", "key"), ("Sessions", "num"), ("Records", "num"), ("Mean difference", "num"), ("95% CI", "num")]) %}
+  {% for h in ("21", "63", "126") %}{% set p = proof.get(h, {}) %}
+  <tr><td>{{ h }} sessions</td><td>{{ ui.badge(p.get("status") or "unproven", "positive" if p.get("status") == "proven" else "negative" if p.get("status") == "disproven" else None, p.get("reason")) }}</td>
+    <td class="num">{{ p.get("sessions") or 0 }}</td><td class="num">{{ p.get("records") or 0 }}</td>
+    <td class="num">{{ '%+.3f'|format(p["mean"]) if p.get("mean") is not none else '—' }}</td>
+    <td class="num">{% if p.get("ci") %}{{ '%+.3f'|format(p["ci"][0]) }} … {{ '%+.3f'|format(p["ci"][1]) }}{% else %}—{% endif %}</td></tr>
+  {% endfor %}
+{% endcall %}
+<p class="muted small prose">Pre-registered: live decisions only, the learner's pick and the ensemble's paired on each session and
+ticker, a moving-block bootstrap over sessions; proven when the 95% lower bound is above zero with at least
+{{ proof_rule.min_sessions }} sessions and {{ proof_rule.min_records }} records; disproven over the last {{ proof_rule.window_disproof }}
+sessions suspends the ratings (fallback).</p>
+
+<h2>Leaderboard — {{ horizon }} sessions</h2>
+{% call ui.table(["Source", ("Recent mean", "num key"), ("Total", "num"), ("Mean", "num"), ("Hit rate", "num"), ("Abstained", "num"), ("n", "num"), "Verdict"], pin_first=True) %}
+  {% for r in board %}
+  <tr><td>{{ r.recommender }}</td><td class="num {{ 'pos' if r.ew_mean > 0 else 'neg' }}">{{ '%+.3f'|format(r.ew_mean) }}</td>
+    <td class="num">{{ '%+.1f'|format(r.total) }}</td><td class="num">{{ '%+.3f'|format(r.mean) }}</td>
+    <td class="num">{{ '%.0f%%'|format(r.hit_rate * 100) }}</td><td class="num">{{ '%.0f%%'|format(r.abstain_share * 100) }}</td>
+    <td class="num">{{ r.n }}</td>
+    <td>{{ ui.badge(r.verdict|replace('_', ' '), 'positive' if r.verdict == 'proven_good' else 'negative' if r.verdict == 'proven_bad' else None, r.get('reason') or (('95% CI ' ~ '%+.3f'|format(r['ci'][0]) ~ ' … ' ~ '%+.3f'|format(r['ci'][1])) if r.get('ci') else '')) }}</td></tr>
+  {% else %}{{ ui.empty_row(8, "No resolved rewards at this horizon yet.") }}{% endfor %}
+{% endcall %}
+
+<h2>Strategy weights the learner has accumulated</h2>
+{% if weights %}{{ ui.bars_svg(weights, "Reward each strategy's calls add to the learner's prediction") }}
+<p class="muted small prose">How much following each strategy's call (long on its long calls, short on its short calls) adds to the
+learner's predicted reward, averaged over the 1-, 3- and 6-month models. Weights grow while a strategy's calls keep paying and decay when they stop.</p>
+{% else %}<p class="muted">The learner has not learned anything yet.</p>{% endif %}
+
+<h2>Ticker × session score</h2>
+{% if heatmap.rows %}
+<div class="heatmap" style="grid-template-columns: max-content repeat({{ heatmap.days|length }}, minmax(8px, 18px))" role="table" aria-label="Score of the learner's pick per ticker and session">
+  {% for row in heatmap.rows %}<span class="heatmap__sym" role="rowheader">{{ row.symbol }}</span>
+    {% for c in row.cells %}{% if c.v is none %}<span class="heatmap__cell heatmap__cell--none" role="cell" title="{{ row.symbol }} {{ c.d }}: no score"></span>
+    {% else %}<span class="heatmap__cell heatmap__cell--{{ c.tone }}" role="cell" style="--pct: {{ c.pct }}%" title="{{ c.title }}"></span>{% endif %}{% endfor %}
+  {% endfor %}
+</div>
+<p class="muted small">{{ heatmap.days[0] }} → {{ heatmap.days[-1] }}. Green is a positive score, red negative, stronger colour = larger;
+hover a cell for the pick and its value (21-session reward when known, otherwise today's mark).</p>
+{% else %}<p class="muted">No live decisions logged yet.</p>{% endif %}
+
+<h2>Paper orders (held to exit)</h2>
+{% call ui.table(["Account", ("Mean", "num key"), ("Orders", "num"), ("Hit rate", "num"), "Verdict"]) %}
+  {% for r in paper %}<tr><td>{{ r.recommender }}</td><td class="num {{ 'pos' if r.mean > 0 else 'neg' }}">{{ '%+.3f'|format(r.mean) }}</td>
+    <td class="num">{{ r.n }}</td><td class="num">{{ '%.0f%%'|format(r.hit_rate * 100) }}</td><td>{{ r.verdict|replace('_', ' ') }}</td></tr>
+  {% else %}{{ ui.empty_row(5, "No paper orders have closed since scoring started.") }}{% endfor %}
+{% endcall %}
+
+<h2>Safeguards and status changes</h2>
+{% call ui.table(["When (UTC)", ("Event", "key"), "Detail"]) %}
+  {% for e in events %}<tr><td>{{ e.at.strftime('%Y-%m-%d %H:%M') }}</td><td>{{ e.type }}</td><td class="small">{{ e.get('detail', '') }}{% if e.get('until') %} (until {{ e['until'].strftime('%Y-%m-%d') }}){% endif %}</td></tr>
+  {% endfor %}
+  {% for e in evaluations %}<tr><td>{{ e.created_at.strftime('%Y-%m-%d %H:%M') }}</td><td>evaluation</td><td class="small">learner {{ e.status }}</td></tr>
+  {% else %}{% if not events %}{{ ui.empty_row(3, "Nothing has fired yet.") }}{% endif %}{% endfor %}
+{% endcall %}
+
+<h2>Report</h2>
+{% if report %}<p class="prose">Latest {{ report.kind }} report: {{ report.created_at.strftime('%Y-%m-%d %H:%M') }} UTC — learner {{ report.status }}.
+<a href="/performance/report.md">Daily or weekly report (markdown)</a> · <a href="/performance/report.md?kind=weekly">latest weekly</a></p>
+{% else %}<p class="muted">The first report is written after the next data session is scored.</p>{% endif %}
+{% endblock %}

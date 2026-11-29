@@ -88,3 +88,38 @@
   <pre><code>{{ code|string|forceescape }}</code></pre>
 </div>
 {%- endmacro %}
+
+{#- A server-rendered line chart (geometry from web/perf.line_chart). One y-axis, a zero line, thin 2px
+    lines in fixed categorical slots, the last point marked and direct-labelled, native hover titles on
+    every point, and a caption naming what is drawn. `fmt` formats values. -#}
+{% macro line_svg(c, label, fmt="%+.2f") -%}
+<figure class="svg-chart" role="group" aria-label="{{ label }}">
+<svg viewBox="0 0 {{ c.w }} {{ c.h }}" class="chart-svg" style="max-width: {{ (c.w * 1.35)|int }}px; min-width: {{ (c.w * 0.9)|int }}px" preserveAspectRatio="xMinYMin meet">
+  <g class="chart-grid">{% for t in c.yticks %}<line x1="{{ c.left }}" x2="{{ c.right }}" y1="{{ t.y }}" y2="{{ t.y }}"/>{% endfor %}
+    <line class="chart-zero" x1="{{ c.left }}" x2="{{ c.right }}" y1="{{ c.zero_y }}" y2="{{ c.zero_y }}"/></g>
+  <g class="chart-axis">{% for t in c.yticks %}<text x="{{ c.left - 6 }}" y="{{ t.y + 4 }}" text-anchor="end">{{ fmt|format(t.v) }}</text>{% endfor %}
+    {% for t in c.xticks %}<text x="{{ t.x }}" y="{{ c.bottom + 16 }}">{{ t.d[:10] }}</text>{% endfor %}</g>
+  {% for s in c.series %}
+  <polyline class="chart-line" points="{{ s.path }}" style="stroke: var(--series-{{ s.slot }})"/>
+  <g class="chart-hover">{% for x, y, d, v in s.hover %}<circle cx="{{ x }}" cy="{{ y }}" r="6"><title>{{ s.label }} · {{ d }} · {{ fmt|format(v) }}</title></circle>{% endfor %}</g>
+  {% for x, y, d, v in s.dots %}<circle class="chart-dot" cx="{{ x }}" cy="{{ y }}" r="4" style="fill: var(--series-{{ s.slot }})"/>{% endfor %}
+  {% if c.series|length <= 4 %}<text class="chart-label" x="{{ s.label_x }}" y="{{ s.label_y + 4 }}">{{ fmt|format(s.last) }}</text>{% endif %}
+  {% endfor %}
+</svg>
+{% if c.series|length > 1 %}<figcaption class="legend-row">{% for s in c.series %}<span class="legend-item"><span class="chart-chip__swatch" style="--chip-color: var(--series-{{ s.slot }})"></span>{{ s.label }}</span>{% endfor %}</figcaption>{% endif %}
+</figure>
+{%- endmacro %}
+
+{#- Horizontal bars around a zero line (geometry from web/perf.diverging_bars), labelled, with values. -#}
+{% macro bars_svg(c, label, fmt="%+.3f") -%}
+<figure class="svg-chart" role="group" aria-label="{{ label }}">
+<svg viewBox="0 0 {{ c.w }} {{ c.h }}" class="chart-svg" style="max-width: {{ c.w }}px; min-width: {{ (c.w * 0.9)|int }}px" preserveAspectRatio="xMinYMin meet">
+  <line class="chart-zero-solid" x1="{{ c.zero }}" x2="{{ c.zero }}" y1="0" y2="{{ c.h }}"/>
+  {% for r in c.rows %}
+  <g><title>{{ r.title }}</title>
+    <text class="chart-axis-label" x="{{ c.label_w - 8 }}" y="{{ r.y + 13 }}" text-anchor="end">{{ r.label|truncate(30, True, '…') }}</text>
+    <rect class="bar bar--{{ r.tone }}" x="{{ r.x }}" y="{{ r.y + 3 }}" width="{{ r.w }}" height="14" rx="3"/>
+    <text class="chart-value" x="{{ r.vx }}" y="{{ r.y + 14 }}" text-anchor="{{ r.anchor }}">{{ fmt|format(r.value) }}</text></g>
+  {% endfor %}
+</svg></figure>
+{%- endmacro %}

@@ -64,6 +64,18 @@ def research() -> str:
     return "/research"
 
 
+def performance(horizon: int | None = None) -> str:
+    if horizon is not None and horizon not in (21, 63, 126):
+        raise ValueError("horizon must be 21, 63 or 126")
+    return _with("/performance", {"h": horizon})
+
+
+def recommendation(asof: str, sym: str, side: str) -> str:
+    if side not in ("long", "short"):
+        raise ValueError("side must be long or short")
+    return f"/recommendation/{quote(asof, safe='')}/{quote(sym, safe='')}/{side}"
+
+
 def connect() -> str:
     return "/connect"
 
@@ -87,6 +99,11 @@ CATALOG = [
     {"page": "paper_account", "path": "/paper/{account_id}",
      "shows": "a paper account: equity chart, positions, orders, transactions, comparison with its baseline"},
     {"page": "research", "path": "/research", "shows": "strategy validation report, lifecycle, overlays and umpires"},
+    {"page": "performance", "path": "/performance",
+     "shows": "how every recommendation source has scored against the market at 1, 3 and 6 months (?h=21|63|126), "
+              "the learner's proof status, strategy weights, a ticker x day score grid, safeguards and reports"},
+    {"page": "recommendation", "path": "/recommendation/{asof}/{symbol}/{side}",
+     "shows": "why one outlook row has its rating: feature effects, uncertainty, score and weight history"},
     {"page": "connect", "path": "/connect", "shows": "how to connect an AI agent to the MCP server"},
     {"page": "api_docs", "path": "/docs", "shows": "REST API reference (OpenAPI)"},
 ]

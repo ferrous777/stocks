@@ -1009,3 +1009,12 @@ def symbol_scores(symbol: str = SymbolPath, limit: int = Query(60, ge=1, le=1000
         d.pop("_id", None)
         d.pop("run_id", None)
     return docs
+
+
+@router.get("/performance/report")
+def performance_report(kind: Literal["daily", "weekly"] | None = None, db: Database = Depends(get_db)):
+    """The latest performance report (markdown and its structured summary)."""
+    d = db.performance_reports.find_one({"kind": kind} if kind else {}, sort=[("created_at", -1)], projection={"_id": 0})
+    if d is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "no performance report yet")
+    return d
