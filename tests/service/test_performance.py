@@ -126,3 +126,25 @@ def test_performance_is_in_the_navigation_and_link_catalog():
     with pytest.raises(ValueError):
         links.recommendation("2025-03-31", "NVDA", "up")
     assert {"performance", "recommendation"} <= {p["page"] for p in links.CATALOG}
+
+
+def test_weight_history_is_in_version_order_past_v9(db, scored):
+    base = learner.latest_state(db)
+    day = dt.datetime(2025, 6, 2, 1, tzinfo=dt.timezone.utc)
+    w = lambda v: {"ma_crossover": {"long": {"long": v}, "short": {"short": v}}}   # noqa: E731
+    db.learner_states.delete_many({})
+    for ver in (9, 10):
+        db.learner_states.insert_one({**{k: base[k] for k in ("profile", "trained")}, "_id": f"s{ver}", "version": ver,
+                                      "created_at": day + dt.timedelta(minutes=ver), "weights": w(float(ver))})
+    d = perf.recommendation(db, scored["asof"], scored["rows"][0]["symbol"], scored["rows"][0]["side"])
+    s = d["weight_chart"]["series"][0]
+    assert [p[3] for p in s["hover"]] == [9.0, 10.0]
+    assert s["hover"][0][0] < s["hover"][1][0]                 # v10 sits to the right of v9, not before it
+    assert s["last"] == 10.0
+
+
+def test_report_records_its_session_in_the_same_write(db, scored):
+    reports.build(db, LATER, "daily", "2025-06-02")
+    d = db.performance_reports.find_one({"kind": "daily"})
+    assert d["data_session"] == "2025-06-02" and d["iso_week"] == [2025, 23]
+    assert reports.due(db, LATER, "2025-06-02") == ["weekly"]

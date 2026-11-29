@@ -261,7 +261,10 @@ def run_tick(db: Database, fetcher: ChartFetcher, settings: Settings, *, pause: 
                 out = scoring.run(db, now)
                 out["learner"] = learner.run(db, now)   # learn from the rewards just joined; re-test the proof
                 from . import reports
-                out["reports"] = reports.run(db, now, _data_session(db))   # daily / weekly, once each
+                try:     # a report failure must not mark the scoring and learning that succeeded as failed
+                    out["reports"] = reports.run(db, now, _data_session(db))   # daily / weekly, once each
+                except Exception as e:
+                    out["reports"] = {"status": "failed", "error": f"{type(e).__name__}: {e}"}
                 return out
             except Exception as e:
                 return {"status": "failed", "error": f"{type(e).__name__}: {e}"}

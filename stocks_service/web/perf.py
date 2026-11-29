@@ -192,18 +192,17 @@ def recommendation(db: Database, asof: str, symbol: str, side: str) -> dict | No
                                      ).sort("version", 1):
         for key, w in (st.get("weights") or {}).items():
             follow = (w["long"]["long"] + w["short"]["short"]) / 2
-            wh.setdefault(key, []).append((st["created_at"].date().isoformat() + f" v{st['version']}", follow))
+            # keyed by the full timestamp so points sort in time order (not "v10" < "v9"); ticks show the date
+            wh.setdefault(key, []).append((f"{st['created_at']:%Y-%m-%dT%H:%M:%S} v{st['version']}", follow))
     keys = sorted(wh)[:8]                     # at most 8 categorical series (there are 8 strategies)
     weight_chart = line_chart([{"key": k, "label": k, "slot": i + 1, "points": wh[k]} for i, k in enumerate(keys)])
     ev = db.learner_evaluations.find_one(sort=[("created_at", -1)])
-    feats = len(learner.context_namespace({"calls": {k: {"direction": "long", "strength": 1} for k in wh},
-                                           "context": {k: 1 for k in ("atr_pct", "atr_pct_rank", "adx14", "ret_21",
-                                                                      "ret_63", "vol_21")},
-                                           "paper_recent": 0.1}))
+    from ..strategies import all_specs
+    strategies = len(all_specs())
     return {"asof": asof, "symbol": symbol, "side": side, "row": row, "rating": row.get("rating") or {},
             "detail": detail, "learned": learned, "contrib": contrib, "history": history,
             "weight_chart": weight_chart, "weight_keys": keys, "state": state,
             "status": (ev or {}).get("status", "unproven"), "proof": (ev or {}).get("horizons") or {},
             "proof_rule": learner.PROOF, "blend": learner.BLEND, "members": learner.MEMBERS,
-            "min_train": learner.MIN_TRAIN, "vw_args": learner.PROFILE.vw_args, "context_features": feats,
+            "min_train": learner.MIN_TRAIN, "vw_args": learner.PROFILE.vw_args, "strategies": strategies,
             "profile": learner.PROFILE.key, "scoring_profile": scoring.PROFILE}

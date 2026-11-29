@@ -36,7 +36,7 @@ def _retros(db: Database, since: dt.datetime | None, now: dt.datetime) -> dict:
     return out
 
 
-def build(db: Database, now: dt.datetime, kind: str) -> dict:
+def build(db: Database, now: dt.datetime, kind: str, data_session: str | None = None) -> dict:
     prev = db.performance_reports.find_one({"kind": kind}, sort=[("created_at", -1)])
     since = prev["created_at"] if prev else None
     ev = db.learner_evaluations.find_one(sort=[("created_at", -1)]) or {}
@@ -86,7 +86,9 @@ def build(db: Database, now: dt.datetime, kind: str) -> dict:
                      "admit them: docs/algorithms_backlog.md.")
     md = "\n".join(lines) + "\n"
     doc = {"kind": kind, "created_at": now, "status": ev.get("status", "unproven"), "sufficient": sufficient,
-           "proven": proven, "retros": retros, "markdown": md}
+           "proven": proven, "retros": retros, "markdown": md, "data_session": data_session,
+           "iso_week": list(dt.date.fromisoformat(data_session).isocalendar()[:2]) if data_session else None}
+    # one write: the report and the session it covers land together, so a crash can never make it re-issue
     db.performance_reports.insert_one(doc)
     return doc
 
@@ -109,9 +111,7 @@ def due(db: Database, now: dt.datetime, data_session: str | None) -> list[str]:
 def run(db: Database, now: dt.datetime, data_session: str | None) -> list[str]:
     made = []
     for kind in due(db, now, data_session):
-        doc = build(db, now, kind)
-        db.performance_reports.update_one({"_id": doc["_id"]}, {"$set": {
-            "data_session": data_session, "iso_week": list(dt.date.fromisoformat(data_session).isocalendar()[:2])}})
+        build(db, now, kind, data_session)
         made.append(kind)
     return made
 

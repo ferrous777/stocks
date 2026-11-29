@@ -60,7 +60,7 @@ with the input minus the prediction without it). Green pushes towards taking thi
 {% call ui.table(["Property", ("Value", "key")]) %}
   <tr><td>Learner</td><td><code>{{ profile }}</code>{% if state %} · version {{ state.version }}{% endif %}</td></tr>
   <tr><td>Models</td><td>3 horizons × {{ members }} bootstrap members (online bagging)</td></tr>
-  <tr><td>Inputs</td><td>{{ context_features }} context features + 3 actions, all context × action interactions</td></tr>
+  <tr><td>Inputs</td><td>{{ strategies }} strategy calls, 6 market measures, the regime and recent paper results, × 3 actions (all context × action interactions)</td></tr>
   <tr><td>Learned from</td><td>{% if state %}{{ state.trained["21"] }} / {{ state.trained["63"] }} / {{ state.trained["126"] }} decisions (21 / 63 / 126 sessions){% else %}—{% endif %}</td></tr>
   <tr><td>Minimum before rating</td><td>{{ min_train }} decisions per horizon</td></tr>
   <tr><td>Update rule</td><td><code>{{ vw_args }}</code> (constant step size: tracks a changing market)</td></tr>
