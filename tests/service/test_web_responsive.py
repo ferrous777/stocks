@@ -62,7 +62,7 @@ def test_phone_tab_bar_keeps_the_main_pages_visible(db):
         tabs = re.findall(r'<a class="tabbar__item" href="([^"]+)"', bar)
         assert tabs == ["/", "/outlook", "/accounts", "/paper"], path
         sheet = bar.split('class="tabbar__sheet"', 1)[1]
-        assert re.findall(r'href="([^"]+)"', sheet) == ["/research", "/ops", "/docs", "/connect", "/security"]
+        assert re.findall(r'href="([^"]+)"', sheet) == ["/research", "/performance", "/ops", "/docs", "/connect", "/security"]
         assert "data-theme-toggle" in sheet and 'action="/logout"' in sheet
         current = re.findall(r'class="tabbar__item"(?: href="([^"]*)")? aria-current="page"', bar)
         expected = {"/": "/", "/outlook": "/outlook", "/accounts": "/accounts", "/paper": "/paper"}.get(path, "")

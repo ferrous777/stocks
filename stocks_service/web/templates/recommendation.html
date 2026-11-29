@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% import "components.html" as ui %}
+{% block title %}{{ symbol }} {{ side }} · Recommendation · Stocks{% endblock %}
+{% block content %}
+{% call ui.page_header(symbol ~ " " ~ side, meta=asof, back=("/outlook", "Outlook")) %}Why this row has its rating, and how that conclusion was reached.{% endcall %}
+
+{% set rt = rating %}
+<div class="stats">
+  {% if rt.status in ("unproven", "proven") %}
+  {{ ui.stat("Rating", rt.grade ~ " · " ~ rt.conviction, hint="grade · conviction (0–100)") }}
+  {{ ui.stat("Predicted reward", '%+.3f'|format(rt.score), hint="blended over " ~ (rt.horizons|join(", ")) ~ " sessions") }}
+  {% else %}{{ ui.stat("Rating", rt.status or "—", hint=rt.reason) }}{% endif %}
+  {{ ui.stat("Status", rt.status or status, tone=("pos" if rt.status == "proven" else "neg" if rt.status == "fallback" else None),
+             hint=("proven on live data" if rt.status == "proven" else "not yet proven on live data" if rt.status == "unproven" else "")) }}
+  {{ ui.stat("Evidence grade", row.grade, hint="the outlook's calibration grade (order rules use this)") }}
+</div>
+
+{% if rt.status == "unproven" %}{% call ui.alert("warning", "Unproven.") %}
+The learner has not yet beaten the plain equal-weight ensemble on live data with statistical confidence, so treat this as research.
+It becomes "proven" automatically when the pre-registered test passes (below).{% endcall %}{% endif %}
+
+<h2>Why</h2>
+{% if detail %}
+<p class="prose">The learner predicts a reward of <strong>{{ '%+.3f'|format(detail.score) }}</strong> for taking this side; across its
+{{ members }} bootstrap models the predictions spread by ±{{ '%.3f'|format(detail.spread) }}, and {{ detail.conviction }}% of them
+predict a positive reward — that share is the conviction, which sets the grade (A ≥ 75, B ≥ 60, C ≥ 50, else D). For this ticker its overall
+pick is <strong>{{ learned.action }}</strong>.</p>
+{% if contrib %}{{ ui.bars_svg(contrib, "What moved the prediction") }}
+<p class="muted small prose">Each bar is the exact effect of one input on the blended prediction (the model is linear: the prediction
+with the input minus the prediction without it). Green pushes towards taking this side, red against.</p>{% endif %}
+{% call ui.table(["Horizon", ("Predicted reward", "num key"), ("Blend weight", "num")]) %}
+  {% for h, v in detail.by_horizon.items() %}<tr><td>{{ h }} sessions</td><td class="num {{ 'pos' if v > 0 else 'neg' }}">{{ '%+.3f'|format(v) }}</td>
+    <td class="num">{{ '%.0f%%'|format(blend[h] * 100) }}</td></tr>{% endfor %}
+{% endcall %}
+{% else %}<p class="muted">{{ rt.reason or "No learner prediction for this row." }}</p>{% endif %}
+
+<h2>This ticker's record ({{ side }}, 21 sessions)</h2>
+{% if history %}{{ ui.line_svg(history, symbol ~ " " ~ side ~ " 21-session reward by decision date") }}
+<p class="muted small prose">The reward a {{ side }} recommendation on this ticker earned 21 sessions later, by the day it was made
+(live and replayed history).</p>{% else %}<p class="muted">No resolved 21-session rewards for this ticker yet.</p>{% endif %}
+
+<h2>How the strategy weights evolved</h2>
+{% if weight_chart %}{{ ui.line_svg(weight_chart, "Accumulated weight of each strategy, by learner version", fmt="%+.3f") }}
+{% else %}<p class="muted">Only one learner version so far; this chart appears once the weights have been updated again.</p>{% endif %}
+
+<h2>How this conclusion was reached</h2>
+<ol class="steps prose">
+  <li><strong>Every recommendation is logged</strong> with what was known that day (each strategy's call and strength, the market regime,
+    volatility, recent paper results, the calibrated estimate).</li>
+  <li><strong>The market scores it</strong> 21, 63 and 126 sessions later: the plan is simulated with real prices and costs; the reward is the
+    risk-adjusted excess over T-bills minus a drawdown penalty, squashed into (−1, 1); abstaining scores −1
+    (<code>{{ scoring_profile.key }}</code>: γ = {{ scoring_profile.gamma }}, λ = {{ scoring_profile.lam }}, κ = {{ scoring_profile.kappa }}).</li>
+  <li><strong>The learner learns from every reward</strong>: a Vowpal Wabbit model per horizon updates its weights by online gradient descent
+    (the Microsoft Decision Service / Azure Personalizer approach), so weights accumulate for inputs whose recommendations paid.</li>
+  <li><strong>It is tested, not trusted</strong>: it stays "unproven" until it beats the equal-weight ensemble on live data
+    (≥ {{ proof_rule.min_sessions }} sessions, ≥ {{ proof_rule.min_records }} records, 95% bootstrap lower bound above zero), and is suspended if disproven.</li>
+</ol>
+
+<h2>Model complexity</h2>
+{% call ui.table(["Property", ("Value", "key")]) %}
+  <tr><td>Learner</td><td><code>{{ profile }}</code>{% if state %} · version {{ state.version }}{% endif %}</td></tr>
+  <tr><td>Models</td><td>3 horizons × {{ members }} bootstrap members (online bagging)</td></tr>
+  <tr><td>Inputs</td><td>{{ context_features }} context features + 3 actions, all context × action interactions</td></tr>
+  <tr><td>Learned from</td><td>{% if state %}{{ state.trained["21"] }} / {{ state.trained["63"] }} / {{ state.trained["126"] }} decisions (21 / 63 / 126 sessions){% else %}—{% endif %}</td></tr>
+  <tr><td>Minimum before rating</td><td>{{ min_train }} decisions per horizon</td></tr>
+  <tr><td>Update rule</td><td><code>{{ vw_args }}</code> (constant step size: tracks a changing market)</td></tr>
+{% endcall %}
+{% endblock %}

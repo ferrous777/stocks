@@ -147,6 +147,9 @@ INDEXES: dict[str, list[IndexModel]] = {
     "learner_evaluations": [
         IndexModel([("created_at", DESCENDING)], name="created_at"),
     ],
+    "performance_reports": [
+        IndexModel([("kind", ASCENDING), ("created_at", DESCENDING)], name="kind_created"),
+    ],
     "learner_events": [
         IndexModel([("type", ASCENDING), ("until", DESCENDING)], name="type_until"),
     ],

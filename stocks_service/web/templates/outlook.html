@@ -40,7 +40,7 @@ profile (<code>POST /api/v1/cost-profiles</code>) and a calibration run (<code>P
     <td><a href="/symbol/{{ r.symbol }}">{{ r.symbol }}</a></td>
     <td class="{{ r.side }}">{{ r.side }}</td>
     {% set rt = r.rating or {} %}
-    <td>{% if rt.status in ('unproven', 'proven') %}{{ ui.badge(rt.grade ~ ' · ' ~ rt.conviction, 'positive' if rt.grade in ('A', 'B') else 'negative' if rt.grade == 'D' else None, rt.reasons|join('\n')) }}
+    <td>{% if rt.status in ('unproven', 'proven') %}<a href="/recommendation/{{ o.asof }}/{{ r.symbol }}/{{ r.side }}" class="rating-link" title="Why this rating">{{ ui.badge(rt.grade ~ ' · ' ~ rt.conviction, 'positive' if rt.grade in ('A', 'B') else 'negative' if rt.grade == 'D' else None, rt.reasons|join('\n')) }}</a>
       <span class="small {{ 'muted' if rt.status == 'unproven' else 'pos' }}">{{ rt.status }}</span>
       {%- else %}<span class="small muted" title="{{ rt.reason }}">{{ rt.status or '—' }}</span>{% endif %}</td>
     <td>{{ ui.badge(r.grade, 'positive' if r.grade in ('A','B') else None, r.source ~ (('\n' ~ r.reasons|join('\n')) if r.reasons else '')) }}</td>

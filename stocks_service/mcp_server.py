@@ -308,7 +308,9 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
         def run():
             res = mcp_ops.recommendation(get_db(), symbol, side)
-            res["links"] = {"chart": url(ctx, L.symbol(res["symbol"])), "outlook": url(ctx, L.outlook(side))}
+            res["links"] = {"chart": url(ctx, L.symbol(res["symbol"])), "outlook": url(ctx, L.outlook(side)),
+                            "explanation": url(ctx, L.recommendation(res["asof"], res["symbol"], side)),
+                            "performance": url(ctx, L.performance())}
             res = _clean(res)
             return res, {"symbol": res["symbol"], "side": side}
 
@@ -324,6 +326,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
         def run():
             res = _clean(mcp_ops.scoreboard(get_db(), horizon))
+            res["links"] = {"performance": url(ctx, L.performance(horizon if horizon in (21, 63, 126) else None))}
             return res, {"horizon": horizon, "status": res["learner"]["status"]}
 
         return audited("get_scoreboard", idn, {"horizon": horizon}, run)

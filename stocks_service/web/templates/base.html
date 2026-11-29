@@ -20,6 +20,7 @@
     {{ ui.nav_link("/accounts", "Accounts", page in ("accounts", "account")) }}
     {{ ui.nav_link("/paper", "Paper", page == "paper") }}
     {{ ui.nav_link("/research", "Research", page == "research") }}
+    {{ ui.nav_link("/performance", "Performance", page in ("performance", "recommendation")) }}
     {{ ui.nav_link("/ops", "Ops", page == "ops") }}
     {{ ui.nav_link("/docs", "API") }}
     {{ ui.nav_link("/connect", "Connect", page == "connect") }}
@@ -36,7 +37,7 @@
 <main class="app-main">{% block content %}{% endblock %}</main>
 {% if request.session.get("user") %}
 {#- Phone navigation: the four main pages stay visible at the bottom; the rest is under More. -#}
-{% set more_pages = ("research", "ops", "connect", "security") %}
+{% set more_pages = ("research", "performance", "recommendation", "ops", "connect", "security") %}
 <nav class="tabbar" aria-label="Main (phone)">
   {% for href, label, active, icon in [
       ("/", "Dashboard", page in ("dashboard", "symbol"), "M3 12h4l3-8 4 16 3-8h4"),
@@ -51,6 +52,7 @@
       <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h.01M12 12h.01M19 12h.01"/></svg><span>More</span></summary>
     <div class="tabbar__sheet">
       {{ ui.nav_link("/research", "Research", page == "research") }}
+      {{ ui.nav_link("/performance", "Performance", page in ("performance", "recommendation")) }}
       {{ ui.nav_link("/ops", "Ops", page == "ops") }}
       {{ ui.nav_link("/docs", "API") }}
       {{ ui.nav_link("/connect", "Connect", page == "connect") }}
