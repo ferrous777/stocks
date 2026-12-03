@@ -48,6 +48,9 @@ Passkeys belong to <code>{{ origin }}</code> and must be added again if the addr
 <p class="muted">No apps connected by sign-in. Add this site as a custom connector in the Claude app with the URL
 <code>{{ origin }}/mcp</code>, then approve it here when asked.</p>
 {% endif %}
+{% if pending %}<form method="post" action="/security/apps/pending/delete" class="cluster small muted">
+  {{ pending }} registration{{ "s" if pending != 1 }} never approved (removed automatically after a day).
+  {{ ui.button("Clear them", size="sm") }}</form>{% endif %}
 <p class="muted small prose">Your sign-in link or password still works, as a way back in if you lose your devices. AI agents do not use
 passkeys: they reach <code>/mcp</code> with an API key (see <a href="/connect">Connect</a>) or, like the Claude app, by
 asking you to approve them here.</p>

@@ -150,6 +150,8 @@ INDEXES: dict[str, list[IndexModel]] = {
     # OAuth for the MCP endpoint (web/oauth.py): expired codes/tokens and never-approved clients are removed.
     "oauth_clients": [IndexModel([("expires_at", ASCENDING)], name="ttl", expireAfterSeconds=0)],
     "oauth_codes": [IndexModel([("expires_at", ASCENDING)], name="ttl", expireAfterSeconds=0)],
+    "oauth_approvals": [IndexModel([("expires_at", ASCENDING)], name="ttl", expireAfterSeconds=0)],
+    "oauth_revoked": [IndexModel([("expires_at", ASCENDING)], name="ttl", expireAfterSeconds=0)],
     "oauth_tokens": [
         IndexModel([("expires_at", ASCENDING)], name="ttl", expireAfterSeconds=0),
         IndexModel([("client_id", ASCENDING), ("kind", ASCENDING)], name="client_kind"),

@@ -153,6 +153,7 @@ def security_page(request: Request, added: bool = False, removed: bool = False, 
                   db: Database = Depends(get_db)):
     from . import oauth
     return _render(request, "security.html", passkeys=passkeys.list_passkeys(db), apps=oauth.connected_apps(db),
+                   pending=oauth.pending_registrations(db),
                    origin=request.app.state.settings.passkey_origin(), current=request.session.get("passkey"),
                    message="Passkey added." if added else "Passkey removed." if removed else
                    "App disconnected." if disconnected else None)
@@ -180,6 +181,13 @@ def remove_passkey(credential_id: str, db: Database = Depends(get_db)):
     if not passkeys.delete(db, credential_id):
         raise HTTPException(404, "Unknown passkey")
     return RedirectResponse("/security?removed=1", status_code=303)
+
+
+@router.post("/security/apps/pending/delete", dependencies=[Depends(require_login)])
+def clear_pending_apps(db: Database = Depends(get_db)):
+    from . import oauth
+    oauth.clear_pending(db)
+    return RedirectResponse("/security?disconnected=1", status_code=303)
 
 
 @router.post("/security/apps/{client_id}/delete", dependencies=[Depends(require_login)])

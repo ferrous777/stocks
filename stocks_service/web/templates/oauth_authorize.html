@@ -5,8 +5,14 @@
 <div style="max-width:480px;margin:var(--space-7) auto">
 {% call ui.card("Allow " ~ client.client_name ~ " to use your Stocks MCP?") %}
 <p class="prose mt-0"><strong>{{ client.client_name }}</strong> (returning to <code>{{ redirect_host }}</code>) is asking to use this
-site's MCP tools: read the outlook, accounts and scores, change the watch list after your confirmation, and place or cancel
-<strong>paper</strong> orders. It can never trade a real account.</p>
+site's MCP tools:</p>
+<ul class="prose">
+  <li>read the outlook, scores and every account;</li>
+  <li>change the watch list (after your confirmation);</li>
+  <li>place and cancel <strong>paper</strong> orders;</li>
+  <li><strong>upload holdings and cash for your real accounts</strong> — applied immediately, for tracking only.</li>
+</ul>
+<p class="prose">It can never place a trade in a real account.</p>
 <p class="small muted prose">Only allow this if you just started connecting it yourself. You can disconnect it at any time on the
 <a href="/security">Security</a> page.</p>
 <form method="post" action="/oauth/authorize" class="cluster">

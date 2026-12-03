@@ -33,7 +33,9 @@ CODE_TTL = dt.timedelta(minutes=10)
 ACCESS_TTL = dt.timedelta(hours=24)
 REFRESH_TTL = dt.timedelta(days=90)
 UNUSED_CLIENT_TTL = dt.timedelta(days=1)     # registrations never approved by the owner are dropped
-MAX_CLIENTS = 200
+APPROVAL_TTL = dt.timedelta(minutes=10)      # an approval form must be submitted within this
+MAX_PENDING = 50          # never-approved registrations kept; beyond this the oldest are evicted, so junk
+MAX_APPROVED = 200        # registrations can never lock out a real sign-in (approved apps need the owner)
 # Exact callbacks of the Claude apps' custom connectors (claude.ai and claude.com).
 ALLOWED_REDIRECTS = {"https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"}
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
@@ -122,9 +124,16 @@ async def register(request: Request, db: Database = Depends(get_db)):
     for g in body.get("grant_types") or ["authorization_code"]:
         if g not in ("authorization_code", "refresh_token"):
             return _error("invalid_client_metadata", f"unsupported grant type {g}")
-    if db.oauth_clients.count_documents({}) >= MAX_CLIENTS:
-        return _error("invalid_client_metadata", "too many registered clients; revoke some on the Security page", 429)
+    if db.oauth_clients.count_documents({"expires_at": {"$exists": False}}) >= MAX_APPROVED:
+        return _error("invalid_client_metadata", "too many connected apps; disconnect some on the Security page", 429)
     now = _now()
+    # Pending (never-approved) registrations are free to make, so they are bounded by evicting the oldest:
+    # a flood of junk registrations pushes out only other unapproved ones, and only the oldest of them.
+    excess = db.oauth_clients.count_documents({"expires_at": {"$exists": True}}) - MAX_PENDING + 1
+    if excess > 0:
+        old = [d["_id"] for d in db.oauth_clients.find({"expires_at": {"$exists": True}}, {"_id": 1})
+               .sort("created_at", 1).limit(excess)]
+        db.oauth_clients.delete_many({"_id": {"$in": old}, "expires_at": {"$exists": True}})
     client_id = secrets.token_urlsafe(24)
     doc = {"_id": client_id, "client_name": str(body.get("client_name") or "Unnamed app")[:80],
            "redirect_uris": uris, "token_endpoint_auth_method": method, "created_at": now,
@@ -185,8 +194,10 @@ def authorize(request: Request, db: Database = Depends(get_db)):
     except LoginRequired:
         request.session["next"] = str(request.url.path) + "?" + str(request.url.query)   # back here after sign-in
         return RedirectResponse("/login", status_code=303)
-    nonce = secrets.token_urlsafe(16)
-    request.session["oauth_nonce"] = nonce
+    nonce = secrets.token_urlsafe(24)
+    # The approval is a server-side, single-use record bound to these exact parameters (not a cookie value,
+    # which a restored or concurrently replayed cookie could present twice).
+    db.oauth_approvals.insert_one({"_id": _hash(nonce), "params": p, "expires_at": _now() + APPROVAL_TTL})
     return _render(request, "oauth_authorize.html", client=client, params=p, nonce=nonce,
                    redirect_host=urlsplit(p["redirect_uri"]).netloc)
 
@@ -197,12 +208,11 @@ async def authorize_decision(request: Request, db: Database = Depends(get_db)):
     origin = issuer(request)
     require_login(request)
     form = await request.form()
-    expected = request.session.pop("oauth_nonce", None)
-    nonce = form.get("nonce") or ""
-    if not expected or not hmac.compare_digest(nonce.encode(), expected.encode()):
-        raise HTTPException(400, "This approval form expired; start the connection again from the app.")
+    approval = db.oauth_approvals.find_one_and_delete({"_id": _hash(form.get("nonce") or "")})   # atomic: once
+    if approval is None or _aware(approval["expires_at"]) < _now():
+        raise HTTPException(400, "This approval form expired or was already used; start the connection again from the app.")
     decision = form.get("decision")
-    p = {k: form.get(k) or None for k in PARAMS}
+    p = approval["params"]          # what the owner saw, never re-read from the submitted form
     client, err = _check_request(db, origin, p)
     if err is not None:
         if isinstance(err, HTTPException):
@@ -220,6 +230,16 @@ async def authorize_decision(request: Request, db: Database = Depends(get_db)):
 
 
 # --- tokens -------------------------------------------------------------------------------------------------
+
+def _aware(t: dt.datetime) -> dt.datetime:
+    return t if t.tzinfo else t.replace(tzinfo=dt.timezone.utc)
+
+
+def _revoke_family(db: Database, family: str, now: dt.datetime) -> None:
+    """End a grant: remember the family as revoked (so tokens issued concurrently are refused too) and delete it."""
+    db.oauth_revoked.update_one({"_id": family}, {"$setOnInsert": {"expires_at": now + REFRESH_TTL}}, upsert=True)
+    db.oauth_tokens.delete_many({"family": family})
+
 
 def _client_auth(db: Database, request: Request, form) -> tuple[dict | None, JSONResponse | None]:
     client_id, secret = form.get("client_id"), form.get("client_secret")
@@ -264,7 +284,7 @@ async def token(request: Request, db: Database = Depends(get_db)):
     grant = form.get("grant_type")
     if grant == "authorization_code":
         code = db.oauth_codes.find_one_and_delete({"_id": _hash(form.get("code") or "")})   # single use
-        if code is None or code["expires_at"].replace(tzinfo=dt.timezone.utc) < now or code["client_id"] != client["_id"]:
+        if code is None or _aware(code["expires_at"]) < now or code["client_id"] != client["_id"]:
             return _error("invalid_grant", "the authorization code is invalid, expired or already used")
         if form.get("redirect_uri") != code["redirect_uri"]:
             return _error("invalid_grant", "redirect_uri does not match the authorization request")
@@ -274,9 +294,20 @@ async def token(request: Request, db: Database = Depends(get_db)):
             return _error("invalid_grant", "PKCE verification failed")
         out = _issue(db, client["_id"], code["resource"], now)
     elif grant == "refresh_token":
-        old = db.oauth_tokens.find_one_and_delete({"_id": _hash(form.get("refresh_token") or ""), "kind": "refresh"})
-        if old is None or old["client_id"] != client["_id"] or old["expires_at"].replace(tzinfo=dt.timezone.utc) < now:
+        h = _hash(form.get("refresh_token") or "")
+        # Spend it atomically but keep its hash (and family) until expiry: presenting a spent refresh token means
+        # it was copied, so the whole grant is revoked, whoever holds the newer tokens (OAuth 2.1 reuse detection).
+        old = db.oauth_tokens.find_one_and_update({"_id": h, "kind": "refresh", "used_at": {"$exists": False}},
+                                                  {"$set": {"used_at": now}})
+        if old is None:
+            spent = db.oauth_tokens.find_one({"_id": h, "kind": "refresh"})
+            if spent is not None:
+                _revoke_family(db, spent["family"], now)
+            return _error("invalid_grant", "the refresh token is invalid, expired or already used")
+        if old["client_id"] != client["_id"] or _aware(old["expires_at"]) < now:
             return _error("invalid_grant", "the refresh token is invalid or expired")
+        if db.oauth_revoked.find_one({"_id": old["family"]}):
+            return _error("invalid_grant", "this grant was revoked")
         out = _issue(db, client["_id"], old["resource"], now, family=old["family"])
     else:
         return _error("unsupported_grant_type", "use authorization_code or refresh_token")
@@ -292,7 +323,7 @@ async def revoke(request: Request, db: Database = Depends(get_db)):
         return err
     tok = db.oauth_tokens.find_one({"_id": _hash(form.get("token") or ""), "client_id": client["_id"]})
     if tok:      # revoking either token ends the whole grant
-        db.oauth_tokens.delete_many({"family": tok["family"]})
+        _revoke_family(db, tok["family"], _now())
     return JSONResponse({}, status_code=200)
 
 
@@ -302,7 +333,12 @@ def valid_access_token(db: Database, token: str, resource: str) -> bool:
     if not token:
         return False
     d = db.oauth_tokens.find_one({"_id": _hash(token), "kind": "access"})
-    return bool(d and d["expires_at"].replace(tzinfo=dt.timezone.utc) > _now() and d["resource"] == resource)
+    if not (d and _aware(d["expires_at"]) > _now() and d["resource"] == resource):
+        return False
+    # Read the current grant state on every request, so a token issued while the app was being disconnected or
+    # its grant revoked is refused at once (not honoured until it expires).
+    return (db.oauth_clients.find_one({"_id": d["client_id"]}, {"_id": 1}) is not None
+            and db.oauth_revoked.find_one({"_id": d["family"]}, {"_id": 1}) is None)
 
 
 def connected_apps(db: Database) -> list[dict]:
@@ -316,7 +352,18 @@ def connected_apps(db: Database) -> list[dict]:
     return out
 
 
+def pending_registrations(db: Database) -> int:
+    return db.oauth_clients.count_documents({"expires_at": {"$exists": True}})
+
+
+def clear_pending(db: Database) -> int:
+    return db.oauth_clients.delete_many({"expires_at": {"$exists": True}}).deleted_count
+
+
 def disconnect(db: Database, client_id: str) -> bool:
+    now = _now()
+    for fam in db.oauth_tokens.distinct("family", {"client_id": client_id}):
+        db.oauth_revoked.update_one({"_id": fam}, {"$setOnInsert": {"expires_at": now + REFRESH_TTL}}, upsert=True)
     db.oauth_tokens.delete_many({"client_id": client_id})
     db.oauth_codes.delete_many({"client_id": client_id})
     return db.oauth_clients.delete_one({"_id": client_id}).deleted_count == 1

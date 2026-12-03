@@ -183,3 +183,100 @@ def test_api_keys_still_work(db):
                                     ("http://user@localhost/cb", False)])
 def test_redirect_rule(uri, ok):
     assert oauth.redirect_allowed(uri) is ok
+
+
+def _grant(c):
+    cl = _register(c)
+    verifier, challenge = _pkce()
+    sign_in = c.cookies.get("session") is None
+    tok = _exchange(c, cl["client_id"], _approve(c, cl["client_id"], challenge, sign_in=sign_in)["code"], verifier).json()
+    return cl, tok
+
+
+def _refresh(c, cl, rt):
+    return c.post("/oauth/token", data={"grant_type": "refresh_token", "client_id": cl["client_id"], "refresh_token": rt})
+
+
+def test_a_replayed_refresh_token_revokes_the_whole_grant(db):
+    """A thief refreshes first; when the owner's app presents the now-spent token, the thief's tokens die too."""
+    with _client(db) as c:
+        cl, tok = _grant(c)
+        thief = _refresh(c, cl, tok["refresh_token"]).json()
+        assert _tools(c, thief["access_token"]).status_code == 200
+        assert _refresh(c, cl, tok["refresh_token"]).json()["error"] == "invalid_grant"      # the owner's app
+        assert _tools(c, thief["access_token"]).status_code == 401
+        assert _refresh(c, cl, thief["refresh_token"]).json()["error"] == "invalid_grant"
+
+
+def test_tokens_issued_during_revocation_or_disconnect_are_refused(db):
+    """Validity reads the current grant state, so a token inserted after revoke/disconnect never works."""
+    with _client(db) as c:
+        cl, tok = _grant(c)
+        fam = db.oauth_tokens.find_one({"kind": "access"})["family"]
+        assert c.post("/oauth/revoke", data={"client_id": cl["client_id"], "token": tok["access_token"]}).status_code == 200
+        late = oauth._issue(db, cl["client_id"], ORIGIN + "/mcp", oauth._now(), family=fam)     # lost the race
+        assert _tools(c, late["access_token"]).status_code == 401
+        cl2, _ = _grant(c)
+        assert oauth.disconnect(db, cl2["client_id"])
+        late = oauth._issue(db, cl2["client_id"], ORIGIN + "/mcp", oauth._now())
+        assert _tools(c, late["access_token"]).status_code == 401
+
+
+def test_an_approval_is_single_use_even_with_a_restored_cookie_or_concurrent_posts(db):
+    import concurrent.futures
+    with _client(db) as c:
+        cl = _register(c)
+        _, challenge = _pkce()
+        q = {"client_id": cl["client_id"], "redirect_uri": CALLBACK, "response_type": "code", "state": "s",
+             "code_challenge": challenge, "code_challenge_method": "S256"}
+        c.get("/oauth/authorize", params=q)
+        c.post("/login/link", data={"token": TOKEN})
+        page = c.get("/oauth/authorize", params=q).text
+        nonce = re.search(r'name="nonce" value="([^"]+)"', page).group(1)
+        cookie = c.cookies.get("session")                     # captured before submitting
+        form = {**q, "nonce": nonce, "decision": "allow"}
+        with concurrent.futures.ThreadPoolExecutor(4) as ex:
+            codes = list(ex.map(lambda _: c.post("/oauth/authorize", data=form, cookies={"session": cookie}).status_code,
+                                range(4)))
+        assert sorted(codes) == [303, 400, 400, 400] and db.oauth_codes.count_documents({}) == 1
+        assert c.post("/oauth/authorize", data=form, cookies={"session": cookie}).status_code == 400   # restored cookie
+
+
+def test_the_approval_uses_what_the_owner_saw_not_the_resubmitted_form(db):
+    with _client(db) as c:
+        cl = _register(c, redirect_uris=[CALLBACK, "http://localhost:5000/cb"])
+        _, challenge = _pkce()
+        q = {"client_id": cl["client_id"], "redirect_uri": CALLBACK, "response_type": "code", "code_challenge": challenge,
+             "code_challenge_method": "S256"}
+        c.get("/oauth/authorize", params=q)
+        c.post("/login/link", data={"token": TOKEN})
+        nonce = re.search(r'name="nonce" value="([^"]+)"', c.get("/oauth/authorize", params=q).text).group(1)
+        r = c.post("/oauth/authorize", data={**q, "redirect_uri": "http://localhost:5000/cb", "nonce": nonce, "decision": "allow"})
+        assert r.headers["location"].startswith(CALLBACK + "?")
+
+
+def test_junk_registrations_cannot_lock_out_a_real_sign_in(db, monkeypatch):
+    monkeypatch.setattr(oauth, "MAX_PENDING", 5)
+    with _client(db) as c:
+        cl, _ = _grant(c)                                     # approved: never evicted
+        for _ in range(20):
+            _register(c, client_name="junk")
+        real = _register(c, client_name="Claude")             # still accepted
+        assert db.oauth_clients.find_one({"_id": real["client_id"]}) and db.oauth_clients.find_one({"_id": cl["client_id"]})
+        assert oauth.pending_registrations(db) == 5
+        page = c.get("/security").text
+        assert "5 registrations never approved" in page
+        assert c.post("/security/apps/pending/delete").status_code == 303
+        assert oauth.pending_registrations(db) == 0 and db.oauth_clients.find_one({"_id": cl["client_id"]})
+
+
+def test_consent_page_discloses_real_account_uploads(db):
+    with _client(db) as c:
+        cl = _register(c)
+        _, challenge = _pkce()
+        q = {"client_id": cl["client_id"], "redirect_uri": CALLBACK, "response_type": "code", "code_challenge": challenge,
+             "code_challenge_method": "S256"}
+        c.get("/oauth/authorize", params=q)
+        c.post("/login/link", data={"token": TOKEN})
+        page = c.get("/oauth/authorize", params=q).text
+        assert "upload holdings and cash for your real accounts" in page and "never place a trade in a real account" in page
