@@ -71,8 +71,17 @@ def _login_page(request: Request, error: str | None = None):
                    passkey_enabled=bool(s.passkey_origin()) and passkeys.has_passkeys(request.app.state.db))
 
 
+def _next(request: Request) -> str:
+    """Where to go after signing in: back to an OAuth approval that sent us to /login, otherwise home."""
+    nxt = request.session.get("next") or ""
+    return nxt if nxt.startswith("/oauth/authorize?") else "/"
+
+
 def _sign_in(request: Request, passkey: str | None = None) -> None:
+    nxt = _next(request)
     request.session.clear()
+    if nxt != "/":
+        request.session["next"] = nxt
     request.session["user"] = "admin"
     if passkey:
         request.session["passkey"] = passkey
@@ -108,7 +117,7 @@ def login_link(request: Request, token: str = Form(...)):
     if not secret or not hmac.compare_digest(token.encode("utf-8"), secret.encode("utf-8")):
         return _login_page(request, "That sign-in link is not valid.")
     _sign_in(request)
-    return RedirectResponse("/", status_code=303)
+    return RedirectResponse(request.session.pop("next", "/"), status_code=303)
 
 
 @router.post("/login", response_class=HTMLResponse)
@@ -119,7 +128,7 @@ def login(request: Request, password: str = Form(...)):
     if not hmac.compare_digest(password.encode("utf-8"), request.app.state.settings.admin_password.encode("utf-8")):
         return _login_page(request, "Incorrect password.")
     _sign_in(request)
-    return RedirectResponse("/", status_code=303)
+    return RedirectResponse(request.session.pop("next", "/"), status_code=303)
 
 
 @router.post("/login/passkey/options")
@@ -136,14 +145,18 @@ def login_passkey(request: Request, credential: dict = Body(..., embed=True), db
     except passkeys.PasskeyError as e:
         return JSONResponse({"detail": str(e)}, status_code=401)   # a response, so the spent challenge is cleared
     _sign_in(request, credential_id)
-    return {"ok": True}
+    return {"ok": True, "next": request.session.pop("next", "/")}
 
 
 @router.get("/security", response_class=HTMLResponse, dependencies=[Depends(require_login)])
-def security_page(request: Request, added: bool = False, removed: bool = False, db: Database = Depends(get_db)):
-    return _render(request, "security.html", passkeys=passkeys.list_passkeys(db),
+def security_page(request: Request, added: bool = False, removed: bool = False, disconnected: bool = False,
+                  db: Database = Depends(get_db)):
+    from . import oauth
+    return _render(request, "security.html", passkeys=passkeys.list_passkeys(db), apps=oauth.connected_apps(db),
+                   pending=oauth.pending_registrations(db),
                    origin=request.app.state.settings.passkey_origin(), current=request.session.get("passkey"),
-                   message="Passkey added." if added else "Passkey removed." if removed else None)
+                   message="Passkey added." if added else "Passkey removed." if removed else
+                   "App disconnected." if disconnected else None)
 
 
 @router.post("/security/passkeys/options", dependencies=[Depends(require_login)])
@@ -168,6 +181,21 @@ def remove_passkey(credential_id: str, db: Database = Depends(get_db)):
     if not passkeys.delete(db, credential_id):
         raise HTTPException(404, "Unknown passkey")
     return RedirectResponse("/security?removed=1", status_code=303)
+
+
+@router.post("/security/apps/pending/delete", dependencies=[Depends(require_login)])
+def clear_pending_apps(db: Database = Depends(get_db)):
+    from . import oauth
+    oauth.clear_pending(db)
+    return RedirectResponse("/security?disconnected=1", status_code=303)
+
+
+@router.post("/security/apps/{client_id}/delete", dependencies=[Depends(require_login)])
+def disconnect_app(client_id: str, db: Database = Depends(get_db)):
+    from . import oauth
+    if not oauth.disconnect(db, client_id):
+        raise HTTPException(404, "Unknown app")
+    return RedirectResponse("/security?disconnected=1", status_code=303)
 
 
 @router.get("/openapi.json", dependencies=[Depends(require_login)])

@@ -37,8 +37,8 @@
     var o = await post("/login/passkey/options");
     o.challenge = toBytes(o.challenge);
     var c = await navigator.credentials.get({ publicKey: o });
-    await post("/login/passkey", { credential: credentialJson(c) });
-    location.assign("/");
+    var r = await post("/login/passkey", { credential: credentialJson(c) });
+    location.assign(r && typeof r.next === "string" && r.next.indexOf("/oauth/authorize?") === 0 ? r.next : "/");
   }
   async function add(name) {
     var o = await post("/security/passkeys/options");

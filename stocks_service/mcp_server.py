@@ -109,20 +109,34 @@ class Holding(BaseModel):
 
 
 class _Auth:
-    """ASGI wrapper: Authorization: Bearer <API key> (constant-time compare)."""
+    """ASGI wrapper: Authorization: Bearer <API key> (constant-time compare) or an OAuth access token the
+    owner approved on the website (web/oauth.py). A 401 points clients at the OAuth discovery document."""
 
-    def __init__(self, app, keys: list[str]):
+    def __init__(self, app, keys: list[str], get_db=None, get_origin=None):
         self.app, self.keys = app, [k.encode() for k in keys]
+        self.get_db, self.get_origin = get_db, get_origin
+
+    async def _oauth_ok(self, token: bytes) -> bool:
+        origin = self.get_origin() if self.get_origin else ""
+        if not (origin and self.get_db and token):
+            return False
+        from anyio import to_thread
+        from .web.oauth import valid_access_token
+        return await to_thread.run_sync(valid_access_token, self.get_db(), token.decode("utf-8", "replace"),
+                                        origin + "/mcp")
 
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":
             headers = dict(scope.get("headers") or [])
             auth = headers.get(b"authorization", b"")
             token = auth[7:].strip() if auth[:7].lower() == b"bearer " else b""
-            if not any(hmac.compare_digest(token, k) for k in self.keys):
+            if not any(hmac.compare_digest(token, k) for k in self.keys) and not await self._oauth_ok(token):
+                origin = self.get_origin() if self.get_origin else ""
+                challenge = (f'Bearer resource_metadata="{origin}/.well-known/oauth-protected-resource"'.encode()
+                             if origin else b"Bearer")
                 await send({"type": "http.response.start", "status": 401,
                             "headers": [(b"content-type", b"application/json"),
-                                        (b"www-authenticate", b"Bearer")]})
+                                        (b"www-authenticate", challenge)]})
                 await send({"type": "http.response.body", "body": b'{"detail":"missing or invalid bearer token"}'})
                 return
         await self.app(scope, receive, send)

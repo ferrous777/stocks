@@ -253,7 +253,12 @@ def test_site_is_closed_to_robots_and_anonymous_visitors(db):
 
 def test_every_page_and_endpoint_requires_authentication(db):
     """A new route must be protected, or listed here deliberately."""
-    public = {"/health", "/login", "/login/link", "/login/passkey", "/login/passkey/options", "/logout", "/robots.txt"}
+    public = {"/health", "/login", "/login/link", "/login/passkey", "/login/passkey/options", "/logout", "/robots.txt",
+              # OAuth for the MCP endpoint: public by the spec, they hold no data; granting access needs the owner's
+              # sign-in on /oauth/authorize (tests/service/test_oauth.py)
+              "/.well-known/oauth-protected-resource", "/.well-known/oauth-protected-resource/mcp",
+              "/.well-known/oauth-authorization-server", "/.well-known/openid-configuration",
+              "/oauth/register", "/oauth/token", "/oauth/revoke", "/oauth/authorize"}
     with _client(db) as c:
         checked = 0
         for route in c.app.routes:

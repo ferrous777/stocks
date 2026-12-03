@@ -101,7 +101,11 @@ def create_app(settings: Settings | None = None, *, db: Database | None = None,
     # Stylesheet etc. for the website; public, contains no data.
     app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
     # MCP for the external AI agent: bearer = an API key; paper accounts only.
-    app.mount("/mcp", _Auth(mcp.streamable_http_app(), keys))
+    # ...or an OAuth token the owner approved on the website (Claude app connectors): web/oauth.py.
+    from ..web.oauth import router as oauth_router
+    app.include_router(oauth_router)
+    app.mount("/mcp", _Auth(mcp.streamable_http_app(), keys, get_db=lambda: app.state.db,
+                            get_origin=settings.passkey_origin))
     app.add_middleware(McpPath)
     from ..ops import RequestTimer   # request timing per route and hour (the Ops page)
     app.add_middleware(RequestTimer, get_db=lambda: app.state.db)
