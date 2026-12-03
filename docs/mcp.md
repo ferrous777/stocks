@@ -4,7 +4,14 @@ The website's **Connect** page (`/connect`) has copy-paste setup for Claude Code
 
 The service exposes an MCP server for an external AI decision-maker:
 - **Endpoint:** `https://stocks-production-8666a97e.up.railway.app/mcp`. It uses streamable HTTP and is stateless.
-- **Auth:** `Authorization: Bearer <one of STOCKS_API_KEYS>`.
+- **Auth:** either of:
+  - `Authorization: Bearer <one of STOCKS_API_KEYS>` (Claude Code, scripts, the API connector);
+  - **OAuth 2.1 sign-in**, for apps that connect by signing in, such as a custom connector in the Claude app (Settings → Connectors → Add custom connector, URL `https://<site>/mcp`, no client ID needed).
+    - The app registers itself (dynamic client registration) and sends you to this website. You sign in with your passkey and press **Allow**.
+    - Only Claude's connector callbacks (`https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`) and loopback addresses are accepted as redirect URIs.
+    - PKCE S256 is required. Access tokens last 24 hours; refresh tokens last 90 days and rotate on every use. Tokens are stored only as hashes.
+    - Connected apps are listed on the **Security** page, where **Disconnect** ends their access immediately.
+    - OAuth needs `STOCKS_PUBLIC_URL` (or Railway's public domain) to name the issuer; without it only API keys work.
 - **Scope:** orders are placed on **paper accounts only**. Real accounts can be read, and their holdings uploaded for tracking, but never traded.
 
 ## Tools

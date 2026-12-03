@@ -1,0 +1,20 @@
+{% extends "base.html" %}
+{% import "components.html" as ui %}
+{% block title %}Connect an app · Stocks{% endblock %}
+{% block content %}
+<div style="max-width:480px;margin:var(--space-7) auto">
+{% call ui.card("Allow " ~ client.client_name ~ " to use your Stocks MCP?") %}
+<p class="prose mt-0"><strong>{{ client.client_name }}</strong> (returning to <code>{{ redirect_host }}</code>) is asking to use this
+site's MCP tools: read the outlook, accounts and scores, change the watch list after your confirmation, and place or cancel
+<strong>paper</strong> orders. It can never trade a real account.</p>
+<p class="small muted prose">Only allow this if you just started connecting it yourself. You can disconnect it at any time on the
+<a href="/security">Security</a> page.</p>
+<form method="post" action="/oauth/authorize" class="cluster">
+  <input type="hidden" name="nonce" value="{{ nonce }}">
+  {% for k, v in params.items() %}{% if v %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endif %}{% endfor %}
+  <button class="btn btn--primary" type="submit" name="decision" value="allow">Allow</button>
+  <button class="btn" type="submit" name="decision" value="deny">Deny</button>
+</form>
+{% endcall %}
+</div>
+{% endblock %}
