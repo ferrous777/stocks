@@ -180,6 +180,11 @@ def test_api_keys_still_work(db):
 
 @pytest.mark.parametrize("uri,ok", [(CALLBACK, True), ("https://claude.com/api/mcp/auth_callback", True),
                                     ("http://[::1]:9/cb", True), ("http://localhost:99999/cb", False),
+                                    ("https://chatgpt.com/connector_platform_oauth_redirect", True),
+                                    ("https://chatgpt.com/connector/oauth/abc_123-XY", True),
+                                    ("https://chatgpt.com/connector/oauth/abc/../evil", False),
+                                    ("https://chatgpt.com.evil.example/connector_platform_oauth_redirect", False),
+                                    ("https://chatgpt.com/connector/oauth/", False),
                                     ("http://user@localhost/cb", False)])
 def test_redirect_rule(uri, ok):
     assert oauth.redirect_allowed(uri) is ok
@@ -280,3 +285,28 @@ def test_consent_page_discloses_real_account_uploads(db):
         c.post("/login/link", data={"token": TOKEN})
         page = c.get("/oauth/authorize", params=q).text
         assert "upload holdings and cash for your real accounts" in page and "never place a trade in a real account" in page
+
+
+def test_chatgpt_can_connect_and_every_authorization_response_names_the_issuer(db):
+    """ChatGPT's stable callback needs RFC 9207 (iss on success and on errors) and offline_access advertised."""
+    with _client(db) as c:
+        md = c.get("/.well-known/oauth-authorization-server").json()
+        assert md["authorization_response_iss_parameter_supported"] is True and "offline_access" in md["scopes_supported"]
+        cb = "https://chatgpt.com/connector_platform_oauth_redirect"
+        cl = c.post("/oauth/register", json={"client_name": "ChatGPT", "redirect_uris": [cb],
+                                              "token_endpoint_auth_method": "none"}).json()
+        verifier, challenge = _pkce()
+        q = {"client_id": cl["client_id"], "redirect_uri": cb, "response_type": "code", "state": "x",
+             "code_challenge": challenge, "code_challenge_method": "S256", "resource": ORIGIN + "/mcp",
+             "scope": "mcp offline_access"}
+        bad = c.get("/oauth/authorize", params={**q, "code_challenge_method": "plain"})
+        assert parse_qs(urlsplit(bad.headers["location"]).query)["iss"] == [ORIGIN]          # iss on an error too
+        c.get("/oauth/authorize", params=q)
+        c.post("/login/link", data={"token": TOKEN})
+        nonce = re.search(r'name="nonce" value="([^"]+)"', c.get("/oauth/authorize", params=q).text).group(1)
+        back = parse_qs(urlsplit(c.post("/oauth/authorize", data={**q, "nonce": nonce, "decision": "allow"}).headers["location"]).query)
+        assert back["iss"] == [ORIGIN]
+        tok = c.post("/oauth/token", data={"grant_type": "authorization_code", "client_id": cl["client_id"],
+                                           "code": back["code"][0], "redirect_uri": cb, "code_verifier": verifier,
+                                           "resource": ORIGIN + "/mcp"}).json()
+        assert tok["refresh_token"] and _tools(c, tok["access_token"]).status_code == 200
