@@ -14,6 +14,13 @@ from typing import Annotated, Any
 
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
+from mcp.types import ToolAnnotations
+
+# MCP tool hints (clients decide from these whether to ask the user before a call). Reads change nothing; the
+# only destructive tools are removing a ticker from the watch list and cancelling a paper order. Every tool
+# works on this service's own data, except add_to_watchlist, which also looks the ticker up at the price
+# source (Yahoo), so it is the one open-world tool. Real accounts are never traded.
+READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 from pydantic import BaseModel, Field
 from pymongo.database import Database
 
@@ -56,7 +63,10 @@ when seeing the chart or table would help.
                     differences are flagged for the user, never treated as trades; ones explained by
                     very recent fills are "pending" (feed delay). Report the result to the user.
 
-4. WATCH-LIST CHANGES NEED THE USER'S YES: add_to_watchlist, remove_from_watchlist
+4. WATCH LIST
+  add_to_watchlist   applied immediately, no confirmation: checks the ticker at the price source,
+                     adds it and loads its daily history. Just do it when the user asks.
+  remove_from_watchlist needs the user's yes:
   a. Call the tool WITHOUT confirm_token. Nothing changes; you get a preview and a confirm_token.
   b. Show the preview to the user and ask whether to go ahead.
   c. Only if the user clearly says yes, call the same tool again with the SAME arguments plus
@@ -266,7 +276,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
     # --- outlook and predictions -----------------------------------------------------------------
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_outlook(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, ctx: Context, side: str | None = None,
                     min_grade: str = "C", limit: int = 50) -> dict:
         """Latest six-month outlook rows ranked by the learner's rating, with each row's plan, evidence grade
@@ -291,7 +301,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
         return audited("get_outlook", idn, {"side": side, "min_grade": min_grade, "limit": limit}, run)
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_prediction(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str, ctx: Context) -> dict:
         """Detailed prediction for one watched ticker: its outlook rows for both sides (grade, entry/stop/target
         plan, expected six-month return with 10th/90th percentiles, P(win), outcome odds, base rate, umpire
@@ -312,7 +322,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
         return audited("get_prediction", idn, {"symbol": symbol}, run)
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_recommendation(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str,
                            side: str, ctx: Context) -> dict:
         """Why one ticker/side has its current rating: the learner's blended predicted reward per horizon,
@@ -330,7 +340,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
         return audited("get_recommendation", idn, {"symbol": symbol, "side": side}, run)
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_scoreboard(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, ctx: Context,
                        horizon: int = 21) -> dict:
         """How every recommendation source has scored against the market at one horizon (21, 63 or 126
@@ -347,7 +357,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
     # --- watch list ------------------------------------------------------------------------------
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_watchlist(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, ctx: Context) -> dict:
         """Every watched symbol (asset class, groups, last close) and the symbols removed from the list."""
         idn = ident(agent_id, model_id, prompt_version)
@@ -361,25 +371,25 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
         return audited("get_watchlist", idn, {}, run)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
     async def add_to_watchlist(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str, ctx: Context,
                                confirm_token: str | None = None) -> dict:
-        """Add a ticker to the watch list (needs the user's confirmation). Without confirm_token: checks the
-        ticker at the price source and previews the change. With the token from that preview: adds it and
-        loads its daily price history, so predictions and the outlook cover it."""
+        """Add a ticker to the watch list, applied immediately (no confirmation): checks the ticker at the
+        price source, adds it and loads its daily price history, so predictions and the outlook cover it.
+        Refused, with nothing changed, if the ticker is unknown or its history cannot be loaded; retry then.
+        confirm_token is accepted for older clients and ignored."""
         idn = ident(agent_id, model_id, prompt_version)
         sym = symbol.strip().upper()
 
-        def apply(now):
-            res = mcp_ops.apply_add(get_db(), get_fetcher(), get_settings(), sym, now)
-            return {**res, "links": {"chart": url(ctx, L.symbol(res["symbol"]))}}
+        def run():
+            res = mcp_ops.apply_add(get_db(), get_fetcher(), get_settings(), sym, _now())
+            out = {"status": "done", **res, "links": {"chart": url(ctx, L.symbol(res["symbol"]))}}
+            return out, {"applied": True, "symbol": res["symbol"]}
 
         import anyio   # the price-source lookup and history load run off the event loop
-        return await anyio.to_thread.run_sync(lambda: confirmed(
-            "add_to_watchlist", idn, {"symbol": sym}, confirm_token,
-            lambda now: mcp_ops.preview_add(get_db(), get_fetcher(), sym, now), apply))
+        return await anyio.to_thread.run_sync(lambda: audited("add_to_watchlist", idn, {"symbol": sym}, run))
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     def remove_from_watchlist(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str,
                               confirm_token: str | None = None) -> dict:
         """Remove a ticker from the watch list (needs the user's confirmation). Without confirm_token: previews
@@ -393,7 +403,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
     # --- accounts --------------------------------------------------------------------------------
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def list_accounts(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, ctx: Context,
                       kind: str | None = None) -> dict:
         """All accounts: the user's real accounts (holdings tracking) and every paper account (AI agent,
@@ -421,7 +431,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
         return audited("list_accounts", idn, {"kind": kind}, run)
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_account(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, account_id: str, ctx: Context) -> dict:
         """One account. Paper: equity, cash, free buying power, reserved cash, positions, and the cost and risk
         profile values the account is charged and limited by. Real: holdings
@@ -454,7 +464,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
         return audited("get_account", idn, {"account_id": account_id}, run)
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_performance(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, account_id: str, ctx: Context,
                         baseline_account: str | None = None, points: int = 60) -> dict:
         """Paper account performance: total return, max drawdown, closed-order win rate and average, the most
@@ -478,7 +488,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
         return audited("get_performance", idn, {"account_id": account_id, "baseline_account": baseline_account,
                                                  "points": points}, run)
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def list_orders(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, account_id: str, ctx: Context,
                     status: str | None = None) -> dict:
         """Orders of a paper account (open, filled, closed, not_filled, cancelled), newest first."""
@@ -493,7 +503,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
         return audited("list_orders", idn, {"account_id": account_id, "status": status}, run)
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def list_transactions(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, account_id: str, ctx: Context,
                           limit: int = 100, cursor: str | None = None) -> dict:
         """Transactions of any account, newest first: fills (buy/sell/short/cover with qty, price, fees) and
@@ -511,7 +521,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
         return audited("list_transactions", idn, {"account_id": account_id, "limit": limit, "cursor": cursor}, run)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
     def upload_holdings(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, account_id: str,
                         positions: list[Holding], ctx: Context, as_of: str | None = None, cash: float | None = None,
                         retrieved_at: str | None = None, source: str | None = None, cash_as_of: str | None = None,
@@ -550,7 +560,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
     # --- paper orders ----------------------------------------------------------------------------
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
     def place_paper_order(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, account_id: str, symbol: str,
                           side: str, qty: int, idempotency_key: str, rationale: str) -> dict:
         """Place a DAY limit order for the next session from the latest outlook row (paper only).
@@ -580,7 +590,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
         return audited("place_paper_order", idn, args, run)
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, idempotentHint=True, openWorldHint=False))
     def cancel_order(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, account_id: str, order_id: str) -> dict:
         """Cancel an open paper order before its session opens."""
         from .accounts.service import AccountError, NotFound
@@ -600,7 +610,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
     # --- links -----------------------------------------------------------------------------------
 
-    @mcp.tool()
+    @mcp.tool(annotations=READ_ONLY)
     def get_links(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, ctx: Context, symbol: str | None = None,
                   chart_range: str | None = None, from_year: int | None = None,
                   compare_years: list[int] | None = None, account_id: str | None = None,

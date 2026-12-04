@@ -17,6 +17,8 @@ The service exposes an MCP server for an external AI decision-maker:
 
 ## Tools
 
+Every tool declares MCP hints (`readOnlyHint`, `destructiveHint`, `openWorldHint`). Reads are marked read-only, so clients need not ask before them. Only `remove_from_watchlist` and `cancel_order` are marked destructive, and only `add_to_watchlist` (which looks the ticker up at Yahoo) is open-world. Whether a client still asks is that client's setting: in Codex and the ChatGPT desktop app, set `default_tools_approval_mode = "approve"` under `[mcp_servers.stocks]`.
+
 Every tool takes three identity arguments, and every call is logged to `agent_decisions` exactly as sent:
 - `agent_id`: a fixed name for the app, e.g. `chatgpt`.
 - `model_id`: the exact model identifier, but only if the app's runtime provides it. Otherwise send `unknown`. Never guess it, and never infer it from `agent_id`.
@@ -29,7 +31,7 @@ Example: `{"agent_id": "chatgpt", "model_id": "unknown", "prompt_version": "v1"}
 | `get_prediction` | Detailed view of one watched ticker: outlook rows for both sides, every strategy's decision, ATR levels with time-to-target odds, recent returns, 52-week range, calendar-year returns, chart links. |
 | `get_outlook` | Latest six-month outlook rows: plan, grade, expected return and percentiles, `placeable_until`, and the cost profile (`cost_profile` key and `cost` values) it was built with. At most 200 rows, no paging. |
 | `get_watchlist` | Watched symbols (and removed ones) with their last close. |
-| `add_to_watchlist` | **Confirmed.** Checks the ticker at Yahoo, adds it and loads its daily history. |
+| `add_to_watchlist` | Applied immediately, with no confirmation. Checks the ticker at Yahoo, adds it and loads its daily history. |
 | `remove_from_watchlist` | **Confirmed.** Stops tracking a ticker and keeps its history. Refused while paper orders or positions need its prices. |
 | `list_accounts` | Real accounts (cash, equity, latest snapshot, open breaks) and every paper account (return, equity, activity), best return first. |
 | `get_account` | Paper: equity, cash, free buying power, reservations, positions, and the account's own `cost` and `risk_limits` values (null if the profile is missing). Real: holdings at the latest close, cash, snapshot, breaks. |
@@ -43,7 +45,7 @@ Example: `{"agent_id": "chatgpt", "model_id": "unknown", "prompt_version": "v1"}
 | `get_scoreboard` | Every recommendation source's accumulated reward at 21, 63 or 126 sessions (total, recent, hit rate, abstentions, verdict), paper orders held to exit as a separate population, the learner's status, and each strategy's accumulated weight. |
 | `get_links` | The page catalog, plus links for a symbol (with an optional chart view: `chart_range`, `from_year` or `compare_years`), an account, or an outlook side. |
 
-**Confirmed** tools (the watch-list changes) change data in two steps:
+**Confirmed** tools (`remove_from_watchlist`) change data in two steps:
 1. Called without `confirm_token`, they only preview the change and return a single-use token. The token is bound to those exact arguments and is valid for 15 minutes.
 2. The agent shows the preview to the user. After the user agrees, it repeats the call with the token.
 
