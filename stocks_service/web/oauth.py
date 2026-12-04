@@ -18,6 +18,7 @@ import base64
 import datetime as dt
 import hashlib
 import hmac
+import re
 import secrets
 from urllib.parse import urlencode, urlsplit
 
@@ -36,8 +37,12 @@ UNUSED_CLIENT_TTL = dt.timedelta(days=1)     # registrations never approved by t
 APPROVAL_TTL = dt.timedelta(minutes=10)      # an approval form must be submitted within this
 MAX_PENDING = 50          # never-approved registrations kept; beyond this the oldest are evicted, so junk
 MAX_APPROVED = 200        # registrations can never lock out a real sign-in (approved apps need the owner)
-# Exact callbacks of the Claude apps' custom connectors (claude.ai and claude.com).
-ALLOWED_REDIRECTS = {"https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback"}
+# Exact callbacks of the Claude apps' custom connectors (claude.ai and claude.com) and ChatGPT's stable
+# connector callback (used because we return `iss`, RFC 9207; developers.openai.com/apps-sdk/build/auth).
+ALLOWED_REDIRECTS = {"https://claude.ai/api/mcp/auth_callback", "https://claude.com/api/mcp/auth_callback",
+                     "https://chatgpt.com/connector_platform_oauth_redirect"}
+# ChatGPT's per-connection callback: https://chatgpt.com/connector/oauth/{callback_id}
+CHATGPT_CALLBACK = re.compile(r"https://chatgpt\.com/connector/oauth/[A-Za-z0-9_-]{1,128}")
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
 
 
@@ -51,7 +56,7 @@ def _hash(secret: str) -> str:
 
 def redirect_allowed(uri: str) -> bool:
     """Claude's connector callbacks, or a loopback address (a client on the owner's machine, RFC 8252)."""
-    if uri in ALLOWED_REDIRECTS:
+    if uri in ALLOWED_REDIRECTS or CHATGPT_CALLBACK.fullmatch(uri):
         return True
     try:
         u = urlsplit(uri)
@@ -80,7 +85,7 @@ def resource_metadata_url(origin: str) -> str:
 def protected_resource(request: Request):
     origin = issuer(request)
     return {"resource": origin + "/mcp", "authorization_servers": [origin], "bearer_methods_supported": ["header"],
-            "scopes_supported": ["mcp"], "resource_name": "Stocks"}
+            "scopes_supported": ["mcp", "offline_access"], "resource_name": "Stocks"}
 
 
 @router.get("/.well-known/oauth-authorization-server")
@@ -91,7 +96,8 @@ def authorization_server(request: Request):
             "token_endpoint": origin + "/oauth/token", "registration_endpoint": origin + "/oauth/register",
             "revocation_endpoint": origin + "/oauth/revoke",
             "response_types_supported": ["code"], "grant_types_supported": ["authorization_code", "refresh_token"],
-            "code_challenge_methods_supported": ["S256"], "scopes_supported": ["mcp"],
+            "code_challenge_methods_supported": ["S256"], "scopes_supported": ["mcp", "offline_access"],
+            "authorization_response_iss_parameter_supported": True,   # RFC 9207: every response carries iss
             "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"]}
 
 
@@ -151,8 +157,8 @@ async def register(request: Request, db: Database = Depends(get_db)):
 
 # --- authorization (the owner approves on this website) ------------------------------------------------------
 
-def _authorize_error(redirect_uri: str, state: str | None, code: str, desc: str) -> RedirectResponse:
-    q = {"error": code, "error_description": desc} | ({"state": state} if state else {})
+def _authorize_error(redirect_uri: str, state: str | None, code: str, desc: str, iss: str) -> RedirectResponse:
+    q = {"error": code, "error_description": desc} | ({"state": state} if state else {}) | {"iss": iss}
     return RedirectResponse(redirect_uri + ("&" if "?" in redirect_uri else "?") + urlencode(q), status_code=303)
 
 
@@ -166,12 +172,12 @@ def _check_request(db: Database, origin: str, p: dict):
         return None, HTTPException(400, "redirect_uri does not match the app's registration.")
     state = p.get("state")
     if p.get("response_type") != "code":
-        return None, _authorize_error(uri, state, "unsupported_response_type", "only response_type=code")
+        return None, _authorize_error(uri, state, "unsupported_response_type", "only response_type=code", origin)
     if not p.get("code_challenge") or p.get("code_challenge_method") != "S256":
-        return None, _authorize_error(uri, state, "invalid_request", "PKCE with code_challenge_method=S256 is required")
+        return None, _authorize_error(uri, state, "invalid_request", "PKCE with code_challenge_method=S256 is required", origin)
     resource = p.get("resource")
     if resource and resource.rstrip("/") not in (origin + "/mcp", origin):
-        return None, _authorize_error(uri, state, "invalid_target", "unknown resource")
+        return None, _authorize_error(uri, state, "invalid_target", "unknown resource", origin)
     return client, None
 
 
@@ -219,7 +225,7 @@ async def authorize_decision(request: Request, db: Database = Depends(get_db)):
             raise err
         return err
     if decision != "allow":
-        return _authorize_error(p["redirect_uri"], p["state"], "access_denied", "the owner declined")
+        return _authorize_error(p["redirect_uri"], p["state"], "access_denied", "the owner declined", origin)
     code = secrets.token_urlsafe(32)
     db.oauth_codes.insert_one({"_id": _hash(code), "client_id": client["_id"], "redirect_uri": p["redirect_uri"],
                                "code_challenge": p["code_challenge"], "resource": origin + "/mcp",

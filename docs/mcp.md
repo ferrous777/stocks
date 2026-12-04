@@ -8,7 +8,8 @@ The service exposes an MCP server for an external AI decision-maker:
   - `Authorization: Bearer <one of STOCKS_API_KEYS>` (Claude Code, scripts, the API connector);
   - **OAuth 2.1 sign-in**, for apps that connect by signing in, such as a custom connector in the Claude app (Settings → Connectors → Add custom connector, URL `https://<site>/mcp`, no client ID needed).
     - The app registers itself (dynamic client registration) and sends you to this website. You sign in with your passkey and press **Allow**.
-    - Only Claude's connector callbacks (`https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`) and loopback addresses are accepted as redirect URIs.
+    - Accepted redirect URIs: Claude's connector callbacks (`https://claude.ai/api/mcp/auth_callback`, `https://claude.com/api/mcp/auth_callback`), ChatGPT's (`https://chatgpt.com/connector_platform_oauth_redirect`, `https://chatgpt.com/connector/oauth/{id}`) and loopback addresses.
+    - **ChatGPT:** on the web, go to Plugins → **+** → *Add custom MCP server*, with URL `https://<site>/mcp` and authentication OAuth (dynamic registration). Every authorization response carries `iss` (RFC 9207), and `offline_access` is advertised, so ChatGPT gets refresh tokens and stays signed in.
     - PKCE S256 is required. Access tokens last 24 hours; refresh tokens last 90 days and rotate on every use. Tokens are stored only as hashes.
     - Connected apps are listed on the **Security** page, where **Disconnect** ends their access immediately.
     - OAuth needs `STOCKS_PUBLIC_URL` (or Railway's public domain) to name the issuer; without it only API keys work.
