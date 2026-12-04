@@ -16,9 +16,10 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
-# MCP tool hints (clients decide from these whether to ask the user before a call). Every tool acts only on
-# this service's own data (openWorld false); reads change nothing; the only destructive ones are removing a
-# ticker from the watch list and cancelling a paper order. Real accounts are never traded.
+# MCP tool hints (clients decide from these whether to ask the user before a call). Reads change nothing; the
+# only destructive tools are removing a ticker from the watch list and cancelling a paper order. Every tool
+# works on this service's own data, except add_to_watchlist, which also looks the ticker up at the price
+# source (Yahoo), so it is the one open-world tool. Real accounts are never traded.
 READ_ONLY = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)
 from pydantic import BaseModel, Field
 from pymongo.database import Database
@@ -370,7 +371,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
 
         return audited("get_watchlist", idn, {}, run)
 
-    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=True))
     async def add_to_watchlist(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str, ctx: Context,
                                confirm_token: str | None = None) -> dict:
         """Add a ticker to the watch list, applied immediately (no confirmation): checks the ticker at the

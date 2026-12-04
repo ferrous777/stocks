@@ -426,4 +426,5 @@ def test_tools_declare_hints_so_clients_do_not_ask_before_reads(db):
                      "list_accounts", "get_account", "get_performance", "list_orders", "list_transactions", "get_links"}
     destructive = {n for n, a in tools.items() if a.get("destructiveHint")}
     assert destructive == {"remove_from_watchlist", "cancel_order"}
-    assert all(a.get("openWorldHint") is False for a in tools.values())
+    # only add_to_watchlist reaches outside (the price source); everything else is this service's own data
+    assert {n for n, a in tools.items() if a.get("openWorldHint") is not False} == {"add_to_watchlist"}

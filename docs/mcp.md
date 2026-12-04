@@ -17,7 +17,7 @@ The service exposes an MCP server for an external AI decision-maker:
 
 ## Tools
 
-Every tool declares MCP hints (`readOnlyHint`, `destructiveHint`, `openWorldHint`). Reads are marked read-only, so clients need not ask before them. Only `remove_from_watchlist` and `cancel_order` are marked destructive. Whether a client still asks is that client's setting: in Codex and the ChatGPT desktop app, set `default_tools_approval_mode = "approve"` under `[mcp_servers.stocks]`.
+Every tool declares MCP hints (`readOnlyHint`, `destructiveHint`, `openWorldHint`). Reads are marked read-only, so clients need not ask before them. Only `remove_from_watchlist` and `cancel_order` are marked destructive, and only `add_to_watchlist` (which looks the ticker up at Yahoo) is open-world. Whether a client still asks is that client's setting: in Codex and the ChatGPT desktop app, set `default_tools_approval_mode = "approve"` under `[mcp_servers.stocks]`.
 
 Every tool takes three identity arguments, and every call is logged to `agent_decisions` exactly as sent:
 - `agent_id`: a fixed name for the app, e.g. `chatgpt`.
