@@ -54,7 +54,7 @@ def test_skill_keeps_identity_and_authority_rules():
     assert '`model_id`: the exact model ID if the runtime states it, otherwise `"unknown"`' in guide
     assert "**Never:** place real orders" in text and "loosen an existing stop" in text
     assert "`paper-agent` only" in text and "`paper-baseline`" in text   # baseline is never operated
-    assert "confirm a watch-list change on the user's behalf" in text
+    assert "confirm a watch-list removal on the user's behalf" in text
     assert "PAPER EXPERIMENT — unvalidated; not a real-money recommendation." in text
     assert "At most **120 words**" in text and "at most **two** new positions" in text
     assert "`paper-agent:<SYMBOL>:<side>:<outlook run_id>:<target session>`" in text

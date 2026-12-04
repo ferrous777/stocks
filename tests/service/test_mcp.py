@@ -214,7 +214,7 @@ def test_prediction_details_one_ticker(db, world, monkeypatch):  # noqa: F811
         assert err and "add_to_watchlist" in msg
 
 
-def test_watchlist_changes_need_a_confirmed_preview(db, world, monkeypatch):  # noqa: F811
+def test_adds_apply_at_once_and_removals_need_a_confirmed_preview(db, world, monkeypatch):  # noqa: F811
     from .conftest import RecordedFetcher, load_yahoo
     db.price_sources.insert_one({"_id": "yahoo_chart:1d", "price_basis": "split_adjusted",
                                  "volume_basis": "split_adjusted"})
@@ -226,19 +226,15 @@ def test_watchlist_changes_need_a_confirmed_preview(db, world, monkeypatch):  # 
                        decided_by={"agent_id": "t"}, now=EVENING)
     with _client(db) as c:
         c.app.state.fetcher = RecordedFetcher({("ORLY", "1d"): load_yahoo("ORLY_1d_2025-06-03_2025-06-17")})
-        # Preview: validated at the price source, nothing changes.
-        pv, err = _call(c, "add_to_watchlist", **IDENT, symbol="orly")
-        assert not err and pv["preview"]["asset_class"] == "equity" and pv["confirm_token"]
-        assert db.symbols.find_one({"_id": "ORLY"}) is None
-        # A token only confirms the previewed arguments, once.
-        msg, err = _call(c, "add_to_watchlist", **IDENT, symbol="INTC", confirm_token=pv["confirm_token"])
-        assert err and "different arguments" in msg
-        done, err = _call(c, "add_to_watchlist", **IDENT, symbol="ORLY", confirm_token=pv["confirm_token"])
+        # Adding applies at once (no confirmation): validated at the price source, history loaded.
+        msg, err = _call(c, "add_to_watchlist", **IDENT, symbol="zzzz-not-a-ticker")
+        assert err
+        done, err = _call(c, "add_to_watchlist", **IDENT, symbol="orly")
         assert not err and done["status"] == "done" and done["history"]["status"] == "loaded", done
         assert db.bars.count_documents({"symbol": "ORLY", "interval": "1d"}) == done["history"]["bars_total"] > 0
         assert done["links"]["chart"] == f"{SITE}/symbol/ORLY"
-        _, err = _call(c, "add_to_watchlist", **IDENT, symbol="ORLY", confirm_token=pv["confirm_token"])
-        assert err   # used
+        msg, err = _call(c, "add_to_watchlist", **IDENT, symbol="ORLY")
+        assert err and "already on the watch list" in msg
         wl, _ = _call(c, "get_watchlist", **IDENT)
         assert "ORLY" in [r["symbol"] for r in wl["watched"]]
         # Removal: refused while a paper order needs the symbol's prices; otherwise previewed, then confirmed.
@@ -256,7 +252,7 @@ def test_watchlist_changes_need_a_confirmed_preview(db, world, monkeypatch):  # 
         wl, _ = _call(c, "get_watchlist", **IDENT)
         assert "INTC" in [r["symbol"] for r in wl["removed"]]
     tools = [d["tool"] for d in db.agent_decisions.find().sort("ts", 1)]
-    assert tools.count("add_to_watchlist") == 4 and tools.count("remove_from_watchlist") == 6
+    assert tools.count("add_to_watchlist") == 3 and tools.count("remove_from_watchlist") == 6
 
 
 def test_fidelity_holdings_upload_applies_directly_and_reconciles(db, world, monkeypatch):  # noqa: F811
@@ -343,15 +339,14 @@ def test_a_failed_first_history_load_changes_nothing_and_can_be_retried(db, worl
 
         def fetch_chart(self, *a):
             Flaky.calls += 1
-            if Flaky.calls == 3:   # 1 preview lookup, 2 confirm lookup, 3 history load
+            if Flaky.calls == 2:   # 1 lookup, 2 history load
                 raise RuntimeError("Yahoo timeout")
             return good.fetch_chart(*a)
     with _client(db) as c:
         c.app.state.fetcher = Flaky()
-        pv, _ = _call(c, "add_to_watchlist", **IDENT, symbol="ORLY")
-        msg, err = _call(c, "add_to_watchlist", **IDENT, symbol="ORLY", confirm_token=pv["confirm_token"])
+        msg, err = _call(c, "add_to_watchlist", **IDENT, symbol="ORLY")
         assert err and "nothing was changed" in msg and db.symbols.find_one({"_id": "ORLY"}) is None
-        done, err = _call(c, "add_to_watchlist", **IDENT, symbol="ORLY", confirm_token=pv["confirm_token"])
+        done, err = _call(c, "add_to_watchlist", **IDENT, symbol="ORLY")      # simply retried
         assert not err and done["history"]["status"] == "loaded"
 
 
@@ -420,3 +415,15 @@ def test_plaid_style_upload_with_unknown_cash_and_mixed_timestamps(db, world, mo
     assert nvda["institution_price_as_of"].isoformat().startswith("2025-06-02") and "institution_price_as_of" not in spy
     assert snap["cash"] is None and snap["institution_as_of"] is None
     assert not db.ledger_events.find_one({"account_id": "fidelity", "symbol": None})   # no invented cash entry
+
+
+def test_tools_declare_hints_so_clients_do_not_ask_before_reads(db):
+    """Without annotations MCP clients must assume every tool may destroy data and ask the user each time."""
+    with _client(db) as c:
+        tools = {t["name"]: t.get("annotations") or {} for t in _rpc(c, "tools/list").json()["result"]["tools"]}
+    reads = {n for n, a in tools.items() if a.get("readOnlyHint")}
+    assert reads == {"get_outlook", "get_prediction", "get_recommendation", "get_scoreboard", "get_watchlist",
+                     "list_accounts", "get_account", "get_performance", "list_orders", "list_transactions", "get_links"}
+    destructive = {n for n, a in tools.items() if a.get("destructiveHint")}
+    assert destructive == {"remove_from_watchlist", "cancel_order"}
+    assert all(a.get("openWorldHint") is False for a in tools.values())

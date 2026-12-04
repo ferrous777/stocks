@@ -150,13 +150,13 @@ def apply_add(db: Database, fetcher, settings, symbol: str, now: dt.datetime) ->
     except Exception as e:
         if _last_bar(db, sym) is None:
             # No history at all: the tick only updates symbols that have bars, so undo the addition and fail;
-            # the confirmation token is released and the same call can simply be retried.
+            # the same call can simply be retried.
             if p["action"] == "re-enable":
                 db.symbols.update_one({"_id": sym}, {"$set": {"enabled": False}, "$unset": {"re_enabled_at": ""}})
             else:
                 db.symbols.delete_one({"_id": sym, "added_via": "mcp", "created_at": now})
             raise OpError(f"could not load {sym}'s price history ({type(e).__name__}: {e}); nothing was changed, "
-                          "retry with the same confirm_token")
+                          "retry the same call")
         # Stored history exists, so the scheduled tick keeps updating it; report the failed refresh.
         history = {"status": "update_failed", "error": f"{type(e).__name__}: {e}",
                    "note": "earlier history is kept and the scheduled update retries"}

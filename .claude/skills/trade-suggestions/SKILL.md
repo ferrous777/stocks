@@ -32,7 +32,7 @@ Keep three decisions independent:
 
 **Never:** place real orders; buy options or futures; enroll in margin; operate baseline, strategy or
 autonomous accounts (`paper-baseline`, `paper-<strategy>-v<n>`); create a paper account or service; loosen
-an existing stop; force a trade; confirm a watch-list change on the user's behalf. The standing paper
+an existing stop; force a trade; confirm a watch-list removal on the user's behalf. The standing paper
 authorization applies to this user, this workflow and `paper-agent` only. It does not need daily
 reconfirmation.
 
