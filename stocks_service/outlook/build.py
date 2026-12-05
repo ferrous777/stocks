@@ -172,9 +172,9 @@ def build_outlook(db: Database, *, now: dt.datetime, calibration: dict | None = 
             continue
         view = series.view_at(asof)
         feats[sym] = umpires.features(view)
-        from ..scoring import context_features
+        from ..scoring import learner_context
         from ..scoring import LIVE as _LIVE, _doc_id
-        learn_ctx[sym] = {"_id": _doc_id(_LIVE, asof.isoformat(), sym), "symbol": sym, "context": context_features(view), "plans": {},
+        learn_ctx[sym] = {"_id": _doc_id(_LIVE, asof.isoformat(), sym), "symbol": sym, "context": learner_context(series, asof), "plans": {},
                           "estimates": {}}
         decisions = {spec.key: decide(view, spec) for spec in all_specs() if len(view) >= spec.min_bars}
         learn_ctx[sym]["calls"] = {k: {"direction": d.direction, "strength": d.strength} for k, d in decisions.items()}

@@ -52,7 +52,7 @@ BOOST_SESSIONS = 21      # after detected drift, rewards count double for this m
 @dataclass(frozen=True)
 class LearnerProfile:
     id: str = "learner"
-    version: int = 1
+    version: int = 2      # 2: market-structure features (structure.features) in the context
     vw_args: str = "--quiet -q ca -b 18 --power_t 0 -l 0.05 --loss_function squared --save_resume"
 
     @property
@@ -92,6 +92,11 @@ def context_namespace(doc: dict) -> dict[str, float]:
             f[k] = v * scale
     if ctx.get("regime"):
         f[f"regime_{_name(ctx['regime'])}"] = 1.0
+    for k in sorted(ctx):                      # market structure (structure.FEATURE_LABELS), already scaled
+        if k.startswith("ms_"):
+            v = _num(ctx[k])
+            if v is not None:
+                f[k] = v
     v = _num(doc.get("paper_recent"))
     if v is not None:
         f["paper_recent"] = v
@@ -211,15 +216,23 @@ def _paper_recent(db: Database, symbol: str, asof: str, window: int = 63) -> flo
 
 
 def _boost(db: Database, now: dt.datetime) -> float:
-    ev = db.learner_events.find_one({"type": "drift", "until": {"$gt": now}})
+    ev = db.learner_events.find_one({"type": "drift", "until": {"$gt": now}, "profile": PROFILE.key})
     return 2.0 if ev else 1.0
+
+
+def _learned_field() -> str:
+    """Per-profile record of which horizons a decision was learned from, so a new learner version learns from
+    every outcome on file instead of skipping those an earlier version consumed."""
+    return f"learned_by.{PROFILE.key.replace('.', '_')}"
 
 
 def update(db: Database, now: dt.datetime, limit: int = 200_000) -> dict:
     """Learn from every newly resolved (decision, horizon), in the order the rewards became known."""
     todo = []
     for h in HORIZONS:
-        q = {f"rewards.{h}.abstain.status": "resolved", "learned": {"$ne": h}}
+        q = {f"rewards.{h}.abstain.status": "resolved", _learned_field(): {"$ne": h},
+             # live records keep the frozen snapshot the rating used; replayed ones must carry the current inputs
+             "$or": [{"source": scoring.LIVE}, {"context_version": scoring.CONTEXT_VERSION}]}
         for doc in db.decision_log.find(q).sort([(f"due.{h}", 1), ("asof", 1), ("symbol", 1)]).limit(limit):
             rewards = {a: doc["rewards"][h][a]["reward"] for a in scoring.ACTIONS
                        if (doc["rewards"][h].get(a) or {}).get("status") == "resolved"}
@@ -237,6 +250,7 @@ def update(db: Database, now: dt.datetime, limit: int = 200_000) -> dict:
             counts[h] = counts.get(h, 0) + 1
         blobs = models.blobs()
         weights = algorithm_weights(models)
+        sweights = structure_weights(models)
     finally:
         models.close()
     version = ((prev or {}).get("version") or 0) + 1
@@ -251,10 +265,11 @@ def update(db: Database, now: dt.datetime, limit: int = 200_000) -> dict:
                       for b in bl]
         db.learner_states.insert_one({"profile": PROFILE.key, "version": version, "created_at": now,
                                       "blobs": ids, "trained": counts, "boost": boost,
-                                      "learned_now": {h: len(v) for h, v in marks.items()}, "weights": weights},
+                                      "learned_now": {h: len(v) for h, v in marks.items()}, "weights": weights,
+                                      "structure_weights": sweights},
                                      session=session)
         for h, doc_ids in marks.items():
-            db.decision_log.update_many({"_id": {"$in": doc_ids}}, {"$addToSet": {"learned": h}}, session=session)
+            db.decision_log.update_many({"_id": {"$in": doc_ids}}, {"$addToSet": {_learned_field(): h}}, session=session)
 
     with db.client.start_session() as s:
         s.with_transaction(txn)
@@ -293,6 +308,19 @@ def algorithm_weights(models: Models) -> dict:
                 eff[action] = tot
             row[direction] = eff
         out[spec.key] = row
+    return out
+
+
+def structure_weights(models: Models) -> dict:
+    """What the learner has accumulated for each market-structure feature: the blended change in predicted
+    reward for each action when that feature is +1 (scaled units), all else absent (exact for a linear model)."""
+    from .structure import FEATURE_LABELS
+    empty = {"_id": "probe", "calls": {}, "context": {}}
+    out = {}
+    for key in FEATURE_LABELS:
+        probe = {**empty, "context": {key: 1.0}}
+        out[key] = {a: sum(w * float(np.mean(models.predict(probe, h, a) - models.predict(empty, h, a)))
+                           for h, w in BLEND.items()) for a in scoring.ACTIONS}
     return out
 
 
@@ -355,6 +383,13 @@ def contributions(models: Models, doc: dict, side: str, usable: dict, top: int =
         val = doc["context"][key]
         label = f"market regime {val}" if key == "regime" else f"{key.replace('_', ' ')} = {val:.3g}"
         out.append({"feature": key, "label": label, "effect": full - pred(d)})
+    from .structure import FEATURE_LABELS
+    for key, label in FEATURE_LABELS.items():
+        val = (doc.get("context") or {}).get(key)
+        if val is None:
+            continue
+        d = {**doc, "context": {k: v for k, v in doc["context"].items() if k != key}}
+        out.append({"feature": key, "label": f"{label} = {val:+.2f}", "effect": full - pred(d)})
     if doc.get("paper_recent") is not None:
         out.append({"feature": "paper_recent", "label": f"recent paper results on this ticker ({doc['paper_recent']:+.2f})",
                     "effect": full - pred({**doc, "paper_recent": None})})
@@ -394,7 +429,8 @@ def evaluate(db: Database, now: dt.datetime) -> dict:
         per_day: dict[str, list[float]] = {}
         n = 0
         for doc in db.decision_log.find({"source": scoring.LIVE, f"rewards.{h}": {"$exists": True},
-                                         "recommenders.learned": {"$exists": True}}).sort("asof", 1):
+                                         "recommenders.learned": {"$exists": True},
+                                         "learner_profile": PROFILE.key}).sort("asof", 1):   # this version's picks only
             a = scoring.recommender_reward(doc, "learned", h)
             b = scoring.recommender_reward(doc, PROOF["baseline"], h)
             if a is None or b is None:
@@ -419,7 +455,7 @@ def evaluate(db: Database, now: dt.datetime) -> dict:
     statuses = [r["status"] for r in out.values()]
     overall = ("fallback" if "disproven" in statuses else "proven" if "proven" in statuses else "unproven")
     doc = {"created_at": now, "profile": PROFILE.key, "horizons": out, "status": overall, "proof": PROOF}
-    prev = db.learner_evaluations.find_one(sort=[("created_at", -1)])
+    prev = latest_evaluation(db)
     db.learner_evaluations.insert_one(doc)
     if prev is None or prev.get("status") != overall:
         _notify(db, now, f"learner_{overall}", f"The recommendation learner is now {overall}.", doc)
@@ -432,9 +468,11 @@ def detect_drift(db: Database, now: dt.datetime, delta: float = 0.05, threshold:
 
     Incremental: only rewards joined since the last run are consumed (cursor and statistics persist in
     ``learner_drift``), and the statistics reset after an alarm, so only new evidence can raise another."""
-    st = db.learner_drift.find_one({"_id": "ph21"}) or {"_id": "ph21", "cursor": None, "n": 0, "m": 0.0, "cum": 0.0,
-                                                         "low": 0.0}
-    q = {"source": scoring.LIVE, "rewards.21.resolved_at": {"$exists": True}, "learned_prediction": {"$exists": True}}
+    key = f"ph21:{PROFILE.key}"                 # per learner version: an older version's errors are not ours
+    st = db.learner_drift.find_one({"_id": key}) or {"_id": key, "cursor": None, "n": 0, "m": 0.0, "cum": 0.0,
+                                                      "low": 0.0}
+    q = {"source": scoring.LIVE, "rewards.21.resolved_at": {"$exists": True}, "learned_prediction": {"$exists": True},
+         "learner_profile": PROFILE.key}
     if st["cursor"] is not None:
         q["rewards.21.resolved_at"] = {"$gt": st["cursor"]}
     fired = False
@@ -459,11 +497,11 @@ def detect_drift(db: Database, now: dt.datetime, delta: float = 0.05, threshold:
             today = sessions.exchange_date(now)
             start = today if sessions.is_session(today) else sessions.next_session(today)
             until = dt.datetime.combine(sessions.session_after_n(start, BOOST_SESSIONS), dt.time(23, 59), dt.timezone.utc)
-            db.learner_events.insert_one({"type": "drift", "at": now, "until": until,
+            db.learner_events.insert_one({"type": "drift", "at": now, "until": until, "profile": PROFILE.key,
                                           "detail": "prediction error rose (Page-Hinkley); new rewards count double"})
             _notify(db, now, "learner_drift", "Recommendation learner: market drift detected; adapting faster for "
                                               f"{BOOST_SESSIONS} sessions.", {"until": until.date().isoformat()})
-    db.learner_drift.replace_one({"_id": "ph21"}, st, upsert=True)
+    db.learner_drift.replace_one({"_id": key}, st, upsert=True)
     if fired:
         return {"status": "drift", "consumed": seen}
     return {"status": "stable" if st["n"] >= min_n else "insufficient", "consumed": seen, "n": st["n"]}
@@ -480,8 +518,13 @@ def _notify(db: Database, now: dt.datetime, kind: str, message: str, detail: dic
         pass
 
 
+def latest_evaluation(db: Database, projection: dict | None = None) -> dict | None:
+    """The latest proof evaluation of the current learner version (an older version's proof never carries over)."""
+    return db.learner_evaluations.find_one({"profile": PROFILE.key}, projection, sort=[("created_at", -1)])
+
+
 def current_status(db: Database) -> str:
-    ev = db.learner_evaluations.find_one(sort=[("created_at", -1)])
+    ev = latest_evaluation(db)
     return ev["status"] if ev else "unproven"
 
 

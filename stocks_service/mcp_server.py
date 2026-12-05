@@ -92,8 +92,9 @@ research, not as a recommendation.
 
 7. THE RATING (the statistical view, so you do not have to work out the statistics)
 Each row has a "rating": a learner that scores every recommendation against what the market then did
-(1, 3 and 6 months later, risk-adjusted, after costs) and keeps re-weighting the strategies from those
-results. rating.grade (A-D) and rating.conviction (0-100) summarise it; rating.reasons say what moved
+(1, 3 and 6 months later, risk-adjusted, after costs) and keeps re-weighting, by gradient descent, the
+strategies and the market-structure features (swing trends, support/resistance distance, Fibonacci
+retracement, regression deviation; see get_market_structure) from those results. rating.grade (A-D) and rating.conviction (0-100) summarise it; rating.reasons say what moved
 it. rating.status is "unproven" until it has beaten the plain equal-weight ensemble on live data with
 statistical confidence -- say so when you use an unproven rating. "fallback" means it was disproven
 and is suspended; "insufficient" means it has not learned enough yet.

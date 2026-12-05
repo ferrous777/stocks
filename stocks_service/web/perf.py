@@ -137,7 +137,7 @@ def performance(db: Database, horizon: str, source: str | None) -> dict:
     if horizon not in learner.HORIZONS:
         horizon = "21"
     state = learner.latest_state(db)
-    ev = db.learner_evaluations.find_one(sort=[("created_at", -1)])
+    ev = learner.latest_evaluation(db)
     board = scoring.ledger(db, horizon, source=source)
     proven = [r for r in board if r["verdict"] == "proven_good"]
     cum = _cumulative(db, horizon, tuple(k for k, _ in COMPARE), source)
@@ -151,14 +151,25 @@ def performance(db: Database, horizon: str, source: str | None) -> dict:
                             "title": f"{key}: following its long calls adds {w['long']['long']:+.3f}, its short calls "
                                      f"{w['short']['short']:+.3f} to the predicted reward"})
         weights.sort(key=lambda x: -x["value"])
+    sweights = []
+    if state and state.get("structure_weights"):
+        from ..structure import FEATURE_LABELS
+        for key, w in state["structure_weights"].items():
+            tilt = w["long"] - w["short"]          # + favours long, - favours short
+            sweights.append({"label": key.removeprefix("ms_").replace("_", " "), "value": tilt,
+                             "title": f"{FEATURE_LABELS.get(key, key)}: at +1 it adds {w['long']:+.3f} to long, "
+                                      f"{w['short']:+.3f} to short, {w['abstain']:+.3f} to abstain"})
+        sweights.sort(key=lambda x: -abs(x["value"]))
     events = list(db.learner_events.find({}, {"_id": 0}).sort("at", -1).limit(20))
-    evals = list(db.learner_evaluations.find({}, {"_id": 0, "created_at": 1, "status": 1}).sort("created_at", -1).limit(10))
+    evals = list(db.learner_evaluations.find({"profile": learner.PROFILE.key}, {"_id": 0, "created_at": 1, "status": 1})
+                 .sort("created_at", -1).limit(10))
     report = db.performance_reports.find_one(sort=[("created_at", -1)], projection={"_id": 0, "markdown": 0})
     return {"horizon": horizon, "source": source, "board": board, "paper": scoring.paper_ledger(db),
             "status": (ev or {}).get("status", "unproven"), "proof": (ev or {}).get("horizons") or {},
             "proof_rule": learner.PROOF, "state": state, "trained": (state or {}).get("trained") or {},
             "min_train": learner.MIN_TRAIN, "chart": chart, "compare": COMPARE,
-            "weights": diverging_bars(weights), "heatmap": heatmap(db), "events": events, "evaluations": evals,
+            "weights": diverging_bars(weights), "structure_weights": diverging_bars(sweights[:12], label_w=200),
+            "heatmap": heatmap(db), "events": events, "evaluations": evals,
             "sufficient": bool(proven) if board else None, "report": report,
             "counts": {"live": db.decision_log.count_documents({"source": scoring.LIVE}),
                        "replay": db.decision_log.count_documents({"source": scoring.REPLAY})}}
@@ -196,7 +207,7 @@ def recommendation(db: Database, asof: str, symbol: str, side: str) -> dict | No
             wh.setdefault(key, []).append((f"{st['created_at']:%Y-%m-%dT%H:%M:%S} v{st['version']}", follow))
     keys = sorted(wh)[:8]                     # at most 8 categorical series (there are 8 strategies)
     weight_chart = line_chart([{"key": k, "label": k, "slot": i + 1, "points": wh[k]} for i, k in enumerate(keys)])
-    ev = db.learner_evaluations.find_one(sort=[("created_at", -1)])
+    ev = learner.latest_evaluation(db)
     from ..strategies import all_specs
     strategies = len(all_specs())
     return {"asof": asof, "symbol": symbol, "side": side, "row": row, "rating": row.get("rating") or {},

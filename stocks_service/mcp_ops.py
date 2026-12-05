@@ -407,6 +407,11 @@ def prediction(db: Database, symbol: str) -> dict:
     return out
 
 
+def _struct_labels() -> dict:
+    from .structure import FEATURE_LABELS
+    return FEATURE_LABELS
+
+
 def market_structure(db: Database, symbol: str, timeframe: str | None = None) -> dict:
     """Full market-structure evidence for one watched ticker (every confirmed pivot with its confirmation
     session, zones, trendlines, Fibonacci swings with alternatives, regression channels); research only."""
@@ -455,7 +460,7 @@ def recommendation(db: Database, symbol: str, side: str, recent: int = 30) -> di
         m = ((d.get("mark") or {}).get(side) or {})
         entry["mark_now"] = m.get("reward")
         history.append(entry)
-    ev = db.learner_evaluations.find_one(sort=[("created_at", -1)], projection={"_id": 0})
+    ev = learner.latest_evaluation(db, {"_id": 0})
     return {"symbol": sym, "side": side, "asof": o["asof"], "rating": row.get("rating"),
             "evidence_grade": row["grade"],
             "prediction": ({"blended_score": detail["score"], "member_spread": detail["spread"],
@@ -476,7 +481,7 @@ def scoreboard(db: Database, horizon: int) -> dict:
         raise ValueError(f"horizon must be one of {scoring.HORIZONS}")
     rows = scoring.ledger(db, str(horizon))
     live = scoring.ledger(db, str(horizon), source=scoring.LIVE)
-    ev = db.learner_evaluations.find_one(sort=[("created_at", -1)], projection={"_id": 0})
+    ev = learner.latest_evaluation(db, {"_id": 0})
     state = learner.latest_state(db)
     proven = [r["recommender"] for r in rows if r["verdict"] == "proven_good"]
     return {"horizon": horizon, "profile": scoring.PROFILE.key, "all": rows, "live_only": live,
@@ -484,7 +489,11 @@ def scoreboard(db: Database, horizon: int) -> dict:
             "learner": {"status": (ev or {}).get("status", "unproven"), "proof": (ev or {}).get("horizons"),
                         "version": state["version"] if state else None,
                         "trained": state["trained"] if state else None,
-                        "strategy_weights": state["weights"] if state else None},
+                        "strategy_weights": state["weights"] if state else None,
+                        # learned per market-structure feature (structure.FEATURE_LABELS), updated by gradient descent
+                        "structure_weights": ({k: {"label": _struct_labels().get(k, k), **v}
+                                               for k, v in state["structure_weights"].items()}
+                                              if state and state.get("structure_weights") else None)},
             "algorithms_sufficient": bool(proven) if rows else None,
             "note": ("No recommendation source is proven good at this horizon yet; candidate algorithms are "
                      "listed in docs/algorithms_backlog.md." if rows and not proven else None)}

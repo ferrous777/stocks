@@ -245,6 +245,22 @@ def context_features(view) -> dict:
     return out
 
 
+# Version of the learner's input context (``learner_context``). Replayed records carry it; the learner only
+# trains on replayed records whose context is current, and a replay re-run refreshes old records' context
+# (point-in-time recomputation; rewards untouched). Live records keep their frozen snapshot.
+CONTEXT_VERSION = "context@2"      # 2: market-structure features
+
+
+def learner_context(series: SymbolSeries, d: dt.date) -> dict:
+    """Everything the learner sees about the market at ``d``'s close: ``context_features`` on the usual
+    400-session view, plus the market-structure features (``structure.features``) on a longer view. Both are
+    point-in-time. Live builds, live logging and replay all use this one function."""
+    from . import structure
+    ctx = context_features(series.view_at(d))
+    ctx.update(structure.features(series.view_at(d, lookback=structure.LOOKBACK)))
+    return ctx
+
+
 def strategy_action(direction: str) -> str:
     return direction if direction in SIDES else "abstain"
 
@@ -328,7 +344,10 @@ def log_live_decisions(db: Database, now: dt.datetime, recent_sessions: int = 10
             pos = {s: v for s, v in base.items() if v is not None and v > 0}
             recommenders["base_rate"] = max(pos, key=pos.get) if pos else "abstain"
             series = cache.get(sym) or cache.setdefault(sym, SymbolSeries.from_db(db, sym))
-            ctx = context_features(series.view_at(d)) if series.has_bar(d) else {}
+            st_id = run.get("learner_state")
+            learner_profile = ((db.learner_states.find_one({"_id": st_id}, {"profile": 1}) or {}).get("profile")
+                               if st_id else None)
+            ctx = learner_context(series, d) if series.has_bar(d) else {}
             inputs = (run.get("learner_inputs") or {}).get(sym)
             if inputs:   # exactly what the learner saw when it rated this build (see build_outlook)
                 estimates = inputs.get("estimates") or {}
@@ -341,6 +360,7 @@ def log_live_decisions(db: Database, now: dt.datetime, recent_sessions: int = 10
             extra = {}
             if rating.get("status") == "rated":
                 recommenders["learned"] = rating["action"]
+                extra["learner_profile"] = learner_profile   # which learner version made the pick (its proof)
                 pred = ((rating.get("sides") or {}).get(rating["action"]) or {}).get("by_horizon", {}).get("21")
                 if pred is not None:
                     extra["learned_prediction"] = pred
@@ -363,7 +383,7 @@ def _decision_doc(asof: str, sym: str, source: str, now, close, atr, plans, call
     d = dt.date.fromisoformat(asof)
     return {"_id": _doc_id(source, asof, sym), "asof": asof, "symbol": sym, "source": source, "created_at": now,
             "profile": PROFILE.key, "close": close, "atr": atr, "sigma1": atr / close, "plans": plans,
-            "calls": calls, "recommenders": recommenders, "cost": cost, "context": ctx,
+            "calls": calls, "recommenders": recommenders, "cost": cost, "context": ctx, "context_version": CONTEXT_VERSION,
             "due": _pending_due(d), "pending": [str(h) for h in HORIZONS], "rewards": {}, **extra}
 
 
@@ -647,7 +667,7 @@ def replay(db: Database, *, start: dt.date, end: dt.date | None, now: dt.datetim
                 calls[spec.key] = {"direction": dec.direction, "strength": dec.strength}
             recommenders = {f"signal:{k}": strategy_action(v["direction"]) for k, v in calls.items()}
             doc = _decision_doc(d.isoformat(), sym, REPLAY, now, float(view.c[-1]), next(iter(plans.values()))["atr"],
-                                plans, calls, recommenders, cost_doc, context_features(view))
+                                plans, calls, recommenders, cost_doc, learner_context(s, d))
             for hz in list(doc["pending"]):
                 if doc["due"][hz] is None or doc["due"][hz] >= hw[0].isoformat():
                     doc["pending"].remove(hz)
@@ -656,8 +676,10 @@ def replay(db: Database, *, start: dt.date, end: dt.date | None, now: dt.datetim
             # Strategy calls are pure point-in-time functions of (version, view), so they are (re)set: a strategy
             # registered after an earlier replay gets its calls on already-replayed sessions, and is scored
             # immediately from the stored full-information rewards. Everything else is set once.
-            first = {k: v for k, v in doc.items() if k not in ("calls", "recommenders")}
+            first = {k: v for k, v in doc.items() if k not in ("calls", "recommenders", "context", "context_version")}
             calls_set = {f"calls.{k}": v for k, v in calls.items()}
+            # the learner's inputs are point-in-time too: refreshed to the current context version
+            calls_set.update({"context": doc["context"], "context_version": CONTEXT_VERSION})
             calls_set.update({f"recommenders.signal:{k}": a for k, a in
                               ((k, strategy_action(v["direction"])) for k, v in calls.items())})
             ops.append(UpdateOne({"_id": doc["_id"]}, {"$setOnInsert": first, "$set": calls_set}, upsert=True))

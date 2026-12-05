@@ -420,3 +420,83 @@ def summarize(view: PointInTimeView, tfs: dict) -> list[str]:
         out.append(f"Possible swing {q['kind']} at {q['price']:.2f} on {q['session'].isoformat()} is provisional: it "
                    f"needs {q['needs_bars']} more session{'s' if q['needs_bars'] != 1 else ''} to confirm.")
     return out
+
+
+# --- learner features -----------------------------------------------------------------------------------------
+
+LOOKBACK = 1300     # daily sessions given to ``features`` (~5 years: enough for 3+ years of weekly and 5 of monthly)
+
+# Every feature the learner may receive, with the plain-English label used to explain a rating. Values are
+# scaled to roughly [-2, 2]; a feature that cannot be computed is absent (the learner treats absent as zero).
+FEATURE_LABELS = {
+    "ms_trend_daily": "daily swing structure (+1 up, -1 down, 0 range)",
+    "ms_trend_weekly": "weekly swing structure (+1 up, -1 down, 0 range)",
+    "ms_trend_monthly": "monthly swing structure (+1 up, -1 down, 0 range)",
+    "ms_tf_conflict": "daily/weekly/monthly structures disagree",
+    "ms_support_atr": "distance down to the nearest support zone (ATR / 5)",
+    "ms_resistance_atr": "distance up to the nearest resistance zone (ATR / 5)",
+    "ms_support_touches": "swing touches of the nearest support zone (/ 3)",
+    "ms_resistance_touches": "swing touches of the nearest resistance zone (/ 3)",
+    "ms_fib_up": "latest daily Fibonacci swing direction (+1 up, -1 down)",
+    "ms_fib_retraced": "share of the latest daily swing retraced by the close",
+    "ms_reg63_dev": "close vs the 63-session regression fit (residual sigmas / 2)",
+    "ms_reg252_dev": "close vs the 252-session regression fit (residual sigmas / 2)",
+    "ms_reg63_change": "63-session regression change",
+    "ms_reg252_change": "252-session regression change",
+    "ms_reg63_r2": "63-session regression R-squared",
+    "ms_reg252_r2": "252-session regression R-squared",
+    "ms_support_line_broken": "a close below the daily support trendline",
+    "ms_resistance_line_broken": "a close above the daily resistance trendline",
+    "ms_provisional_high": "a provisional daily swing high is forming",
+    "ms_provisional_low": "a provisional daily swing low is forming",
+}
+_TREND = {"uptrend": 1.0, "downtrend": -1.0, "range": 0.0}
+
+
+def _clip(x: float, lo: float, hi: float) -> float:
+    return float(min(hi, max(lo, x)))
+
+
+def features(view: PointInTimeView) -> dict[str, float]:
+    """Market structure at the view's close as learner inputs (point-in-time like ``analyze``; give it the last
+    ``LOOKBACK`` sessions). Keys are in ``FEATURE_LABELS``; anything unavailable is omitted, never guessed."""
+    r = analyze(view)
+    out: dict[str, float] = {}
+    tfs = r["timeframes"]
+    for tf in ("daily", "weekly", "monthly"):
+        t = tfs[tf]
+        if "structure" in t and t["structure"]["trend"] in _TREND:
+            out[f"ms_trend_{tf}"] = _TREND[t["structure"]["trend"]]
+    if r["agreement"]["conflict"]:
+        out["ms_tf_conflict"] = 1.0
+    d = tfs["daily"]
+    if "unavailable" not in d:
+        close = float(view.c[-1])
+        for role in ("support", "resistance"):
+            z = nearest_zone(d["zones"], role)
+            if z:
+                out[f"ms_{role}_atr"] = _clip(abs(z[0]["distance_atr"]) / 5, 0, 2)
+                out[f"ms_{role}_touches"] = _clip(z[0]["touches"] / 3, 0, 2)
+        f = d["fibonacci"]
+        if "unavailable" not in f:
+            hi = max(f["anchors"]["from"]["price"], f["anchors"]["to"]["price"])
+            lo = min(f["anchors"]["from"]["price"], f["anchors"]["to"]["price"])
+            up = f["direction"] == "up"
+            out["ms_fib_up"] = 1.0 if up else -1.0
+            out["ms_fib_retraced"] = _clip(((hi - close) if up else (close - lo)) / (hi - lo), -0.5, 1.5)
+        for name, word in (("support", "support"), ("resistance", "resistance")):
+            tl = d["trendlines"].get(name) or {}
+            if tl.get("first_close_beyond"):
+                out[f"ms_{word}_line_broken"] = 1.0
+        for q in d["provisional_pivots"]:
+            out[f"ms_provisional_{q['kind']}"] = 1.0
+    for g in r["regression"]:
+        if "unavailable" in g:
+            continue
+        w = g["window"]
+        if g["close_vs_fit_sigmas"] is not None:
+            out[f"ms_reg{w}_dev"] = _clip(g["close_vs_fit_sigmas"] / 2, -2, 2)
+        out[f"ms_reg{w}_change"] = _clip(g["window_change"], -1, 1)
+        if g["r_squared"] is not None:
+            out[f"ms_reg{w}_r2"] = g["r_squared"]
+    return out
