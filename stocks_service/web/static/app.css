@@ -359,3 +359,22 @@ code { font: 0.9em var(--font-mono); background: var(--color-surface-muted); pad
 .heatmap__cell--neg { background: color-mix(in oklab, var(--color-negative) var(--pct), var(--color-surface-muted)); }
 .heatmap__cell--none { background: transparent; border: 1px dashed var(--color-border); }
 .rating-link { text-decoration: none; }
+
+/* Market-structure overlays on the price chart (values come from the server's analysis) */
+.chart-wick { stroke: var(--color-text-muted); stroke-width: 1; }
+.chart-candle { stroke-width: 1; }
+.chart-candle--up { fill: var(--color-surface); stroke: var(--color-positive); }
+.chart-candle--down { fill: var(--color-negative); stroke: var(--color-negative); }
+.chart-zone { opacity: .14; }
+.chart-zone--support { fill: var(--color-positive); }
+.chart-zone--resistance { fill: var(--color-negative); }
+.chart-zone--at { fill: var(--color-text-muted); }
+.chart-reg { fill: none; stroke: var(--series-7); stroke-width: 1.5; }
+.chart-reg--band { stroke-dasharray: 4 3; stroke-width: 1; }
+.chart-fib { stroke: var(--series-4); stroke-width: 1; stroke-dasharray: 2 3; }
+.chart-fib-anchor { stroke: var(--series-4); stroke-width: 1.5; }
+.chart-fib-label { fill: var(--color-text-muted); font-size: 10px; }
+.chart-pivot { stroke: var(--color-surface); stroke-width: 1.5; }
+.chart-pivot--high { fill: var(--series-2); }
+.chart-pivot--low { fill: var(--series-1); }
+.chart-pivot--provisional { fill: none; stroke: var(--color-text); stroke-width: 1.5; stroke-dasharray: 2 2; }

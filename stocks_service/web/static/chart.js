@@ -13,6 +13,11 @@
 // ?compare=2020,2021,2022 (compare mode with those years; only the most recent eight are offered).
 // Options on the container: data-chart-label (series name, default "Close") and data-chart-modes
 // ("range" hides the Compare years mode, e.g. for an equity curve).
+//
+// Market structure (optional): data-structure-src="ID" names a JSON script with the server's
+// market-structure analysis (stocks_service/structure.py, the same values the MCP returns). In range mode
+// toggles then draw candlesticks, confirmed/provisional pivots, support/resistance zones, the latest
+// Fibonacci swing and the 63/252-session regression channels. Nothing is computed here: positions only.
 (function () {
   "use strict";
   var SVGNS = "http://www.w3.org/2000/svg";
@@ -53,7 +58,13 @@
   function PriceChart(root) {
     var data = JSON.parse(document.getElementById(root.dataset.chartSrc).textContent);
     this.root = root;
-    this.pts = data.dates.map(function (s, i) { return { d: parseDate(s), c: data.closes[i] }; });
+    this.pts = data.dates.map(function (s, i) {
+      return { d: parseDate(s), c: data.closes[i], o: data.opens ? data.opens[i] : null,
+               h: data.highs ? data.highs[i] : null, l: data.lows ? data.lows[i] : null };
+    }).filter(function (p) { return p.c != null; });
+    var ss = root.dataset.structureSrc && document.getElementById(root.dataset.structureSrc);
+    this.structure = ss ? JSON.parse(ss.textContent) : null;
+    this.overlays = { candles: false, pivots: !!this.structure, zones: false, fib: false, regression: false };
     this.years = [];
     var seen = {};
     this.pts.forEach(function (p) { var y = p.d.getUTCFullYear(); if (!seen[y]) { seen[y] = 1; this.years.push(y); } }, this);
@@ -160,6 +171,20 @@
     });
     controls.appendChild(this.yearBox);
 
+    // Market-structure overlays (range mode only)
+    this.overlayBox = h("div", { class: "cluster", role: "group", "aria-label": "Overlays" });
+    this.overlayButtons = {};
+    if (this.structure) {
+      [["candles", "Candles"], ["pivots", "Swings"], ["zones", "Zones"], ["fib", "Fibonacci"], ["regression", "Regression"]]
+        .forEach(function (o) {
+          var b = h("button", { type: "button", class: "chart-chip" }, o[1]);
+          b.addEventListener("click", function () { self.overlays[o[0]] = !self.overlays[o[0]]; self.render(); });
+          self.overlayButtons[o[0]] = b;
+          self.overlayBox.appendChild(b);
+        });
+      controls.appendChild(this.overlayBox);
+    }
+
     this.plot = root.querySelector(".price-chart__plot");
     this.caption = root.querySelector(".price-chart__caption");
     this.tip = h("div", { class: "chart-tooltip", role: "status", "aria-live": "polite", hidden: "" });
@@ -181,7 +206,7 @@
       var sel = pts.filter(function (p) { return p.d >= start; });
       var base = sel.length ? sel[0].c : null;
       return { kind: "price", series: [{ key: "close", label: this.label, color: "var(--color-accent)",
-        values: sel.map(function (p) { return { x: +p.d, y: p.c, d: p.d, c: p.c, chg: p.c / base - 1 }; }) }] };
+        values: sel.map(function (p) { return { x: +p.d, y: p.c, d: p.d, c: p.c, o: p.o, h: p.h, l: p.l, chg: p.c / base - 1 }; }) }] };
     }
     var self = this, prevClose = {};
     var byYear = {};
@@ -203,6 +228,8 @@
     this.rangeBox.hidden = this.mode !== "range";
     this.yearBox.hidden = this.mode !== "years";
     this.compareYears.forEach(function (y) { self.yearButtons[y].setAttribute("aria-pressed", String(self.selectedYears.indexOf(y) >= 0)); });
+    this.overlayBox.hidden = this.mode !== "range";
+    Object.keys(this.overlayButtons).forEach(function (k) { self.overlayButtons[k].setAttribute("aria-pressed", String(!!self.overlays[k])); });
     if (this.yearSelect) this.yearSelect.value = this.fromYear ? String(this.fromYear) : "";
     this.writeUrl();
 
@@ -218,7 +245,12 @@
     var x0, x1;
     if (spec.kind === "pct") { x0 = 0; x1 = YEAR_DAYS; }
     else { x0 = all[0].x; x1 = all[all.length - 1].x; }
-    var ys = all.map(function (v) { return v.y; });
+    var candles = spec.kind === "price" && this.overlays.candles && all.length <= 400 && all[0].h != null;
+    var ys = [];
+    all.forEach(function (v) { ys.push(v.y); if (candles && v.h != null) { ys.push(v.h); ys.push(v.l); } });
+    // enabled swings use intraday highs/lows: widen the axis so none in range is clipped
+    var swingsShown = spec.kind === "price" && this.structure && this.overlays.pivots ? this.pivotsIn(all[0].x, all[all.length - 1].x) : [];
+    swingsShown.forEach(function (p) { ys.push(p.price); });
     var lo = Math.min.apply(null, ys), hi = Math.max.apply(null, ys);
     if (spec.kind === "pct") { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
     var pad = (hi - lo) * 0.06 || Math.abs(hi) * 0.05 || 1; lo -= pad; hi += pad;
@@ -251,8 +283,21 @@
           : MONTHS[d.getUTCMonth()] + " " + String(d.getUTCFullYear()).slice(2);
       }
     }
-    // lines
+    // lines (or candlesticks: up = close >= open, hollow; down = filled)
+    if (candles) {
+      var cw = Math.max(1, Math.min(9, iw / all.length * 0.6));
+      var cg = el("g", { class: "chart-candles" }, svg);
+      all.forEach(function (v) {
+        if (v.o == null || v.h == null || v.l == null) return;
+        var x = sx(v.x), up = v.c >= v.o;
+        el("line", { x1: x, x2: x, y1: sy(v.h), y2: sy(v.l), class: "chart-wick" }, cg);
+        el("rect", { x: x - cw / 2, y: sy(Math.max(v.o, v.c)), width: cw, height: Math.max(1, Math.abs(sy(v.o) - sy(v.c))),
+                     class: up ? "chart-candle chart-candle--up" : "chart-candle chart-candle--down" }, cg);
+      });
+    }
+    if (spec.kind === "price" && this.structure) this.drawStructure(svg, all, sx, sy, PAD.left, PAD.top, iw, ih, x0, x1);
     spec.series.forEach(function (s) {
+      if (candles) return;
       var dpath = s.values.map(function (v, i) { return (i ? "L" : "M") + sx(v.x).toFixed(1) + "," + sy(v.y).toFixed(1); }).join("");
       el("path", { d: dpath, class: "chart-line", style: "stroke:" + s.color }, svg);
     });
@@ -296,6 +341,7 @@
         self.tip.appendChild(h("div", { class: "chart-tooltip__title" }, fmtDate(v.d)));
         self.tip.appendChild(h("div", {}, self.label + " " + fmtPrice(v.c)));
         self.tip.appendChild(h("div", { class: "muted" }, fmtPct(v.chg) + " since range start"));
+        self.structureTip(v).forEach(function (line) { self.tip.appendChild(h("div", { class: "small" }, line)); });
       } else {
         var md = rows[0].v.d;
         self.tip.appendChild(h("div", { class: "chart-tooltip__title" }, MONTHS[md.getUTCMonth()] + " " + md.getUTCDate()));
@@ -348,6 +394,99 @@
     svg.setAttribute("aria-label", cap + ". Use the arrow keys, Page Up/Down, Home and End to read each session's values.");
     this.caption.textContent = cap;
     this.plot.insertBefore(svg, this.tip);
+  };
+
+  // Confirmed and provisional swings whose bar lies in [t0, t1] (ms timestamps).
+  PriceChart.prototype.pivotsIn = function (t0, t1) {
+    var d = (this.structure && this.structure.daily) || {};
+    var inR = function (p) { var t = +parseDate(p.session); return t >= t0 && t <= t1; };
+    return (d.pivots || []).filter(inR).concat((d.provisional_pivots || []).filter(inR));
+  };
+
+  // Tooltip lines for the hovered session from the enabled overlays (the server's values, not recomputed).
+  PriceChart.prototype.structureTip = function (v) {
+    var st = this.structure, ov = this.overlays, out = [];
+    if (!st || !st.daily) return out;
+    var day = fmtDate(v.d), d = st.daily;
+    if (ov.pivots) {
+      (d.pivots || []).forEach(function (p) {
+        if (p.session === day) out.push("Swing " + p.kind + " " + fmtPrice(p.price) + (p.label ? " (" + p.label + ")" : "") + ", confirmed " + p.confirmed_at);
+      });
+      (d.provisional_pivots || []).forEach(function (p) {
+        if (p.session === day) out.push("Provisional swing " + p.kind + " " + fmtPrice(p.price) + ", needs " + p.needs_bars + " more session(s)");
+      });
+    }
+    if (ov.zones && d.zones && d.zones.length) {
+      var z = d.zones.slice().sort(function (a, b) { return Math.abs(a.mid - v.c) - Math.abs(b.mid - v.c); })[0];
+      out.push("Nearest zone " + fmtPrice(z.low) + "–" + fmtPrice(z.high) + " (" + z.touches + " touch" + (z.touches === 1 ? "" : "es") + ", last " + z.last_touch + ")");
+    }
+    if (ov.fib && d.fibonacci && !d.fibonacci.unavailable) {
+      var lv = d.fibonacci.retracements.concat(d.fibonacci.extensions)
+        .sort(function (a, b) { return Math.abs(a.price - v.c) - Math.abs(b.price - v.c); })[0];
+      out.push("Nearest Fibonacci " + (lv.ratio * 100).toFixed(1) + "% at " + fmtPrice(lv.price));
+    }
+    return out;
+  };
+
+  // Overlays from the server's market-structure analysis (positions only; values are the server's).
+  PriceChart.prototype.drawStructure = function (svg, all, sx, sy, left, top, iw, ih, x0, x1) {
+    var st = this.structure, d = st.daily || {}, ov = this.overlays, self = this;
+    var clipId = "clip-" + Math.random().toString(36).slice(2);
+    var cp = el("clipPath", { id: clipId }, el("defs", {}, svg));
+    el("rect", { x: left, y: top, width: iw, height: ih }, cp);
+    var g = el("g", { class: "chart-structure", "clip-path": "url(#" + clipId + ")" }, svg);
+    var inRange = function (iso) { var t = +parseDate(iso); return t >= x0 && t <= x1; };
+    function tip(node, text) { el("title", {}, node).textContent = text; }
+    if (ov.zones && d.zones) {
+      d.zones.forEach(function (z) {
+        var y1 = sy(z.high), y2 = sy(z.low);
+        var r = el("rect", { x: left, y: Math.min(y1, y2) - 1, width: iw, height: Math.max(2, Math.abs(y2 - y1) + 2),
+                             class: "chart-zone chart-zone--" + (z.role === "support" ? "support" : z.role === "resistance" ? "resistance" : "at") }, g);
+        tip(r, z.role + " zone " + fmtPrice(z.low) + "–" + fmtPrice(z.high) + " · " + z.touches + " swing touch" +
+               (z.touches === 1 ? "" : "es") + " · last " + z.last_touch);
+      });
+    }
+    if (ov.regression && st.regression) {
+      st.regression.forEach(function (r) {
+        if (r.unavailable) return;
+        var n = r.window, pts = self.pts.slice(-n);
+        if (pts.length !== n) return;
+        [[0, "chart-reg"], [r.band_sigmas, "chart-reg chart-reg--band"], [-r.band_sigmas, "chart-reg chart-reg--band"]].forEach(function (b) {
+          var path = pts.map(function (p, i) {
+            var v = r.fitted_at_end * Math.exp(r.slope_per_session * (i - (n - 1)) + b[0] * r.residual_sigma);
+            return (i ? "L" : "M") + sx(+p.d).toFixed(1) + "," + sy(v).toFixed(1);
+          }).join("");
+          tip(el("path", { d: path, class: b[1] }, g), n + "-session log-price regression" + (b[0] ? " ± " + r.band_sigmas +
+              " residual σ (fit dispersion, not a forecast interval)" : " (fit)"));
+        });
+      });
+    }
+    if (ov.fib && d.fibonacci && !d.fibonacci.unavailable) {
+      var f = d.fibonacci, xa = Math.max(left, sx(+parseDate(f.anchors.from.session)));
+      el("line", { x1: sx(+parseDate(f.anchors.from.session)), y1: sy(f.anchors.from.price),
+                   x2: sx(+parseDate(f.anchors.to.session)), y2: sy(f.anchors.to.price), class: "chart-fib-anchor" }, g);
+      f.retracements.concat(f.extensions).forEach(function (lv) {
+        var y = sy(lv.price);
+        tip(el("line", { x1: xa, x2: left + iw, y1: y, y2: y, class: "chart-fib" }, g),
+            (lv.ratio * 100).toFixed(1) + "% " + (lv.ratio > 1 ? "extension" : "retracement") + " " + fmtPrice(lv.price) +
+            (lv.note ? " (" + lv.note + ")" : ""));
+        var t = el("text", { x: left + iw - 4, y: y - 3, "text-anchor": "end", class: "chart-fib-label" }, g);
+        t.textContent = (lv.ratio * 100).toFixed(1) + "%";
+      });
+    }
+    if (ov.pivots && d.pivots) {   // details for each swing are in the hover tooltip
+      d.pivots.filter(function (p) { return inRange(p.session); }).forEach(function (p) {
+        var c = el("circle", { cx: sx(+parseDate(p.session)), cy: sy(p.price), r: 3.5,
+                               class: "chart-pivot chart-pivot--" + p.kind }, g);
+        tip(c, "Swing " + p.kind + " " + fmtPrice(p.price) + " on " + p.session + (p.label ? " (" + p.label + ")" : "") +
+               " · confirmed " + p.confirmed_at);
+      });
+      (d.provisional_pivots || []).filter(function (p) { return inRange(p.session); }).forEach(function (p) {
+        var c = el("circle", { cx: sx(+parseDate(p.session)), cy: sy(p.price), r: 4.5,
+                               class: "chart-pivot chart-pivot--provisional" }, g);
+        tip(c, "Provisional swing " + p.kind + " " + fmtPrice(p.price) + " on " + p.session + " · needs " + p.needs_bars + " more session(s)");
+      });
+    }
   };
 
   document.querySelectorAll(".price-chart[data-chart-src]").forEach(function (root) { new PriceChart(root); });
