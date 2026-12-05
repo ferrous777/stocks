@@ -69,6 +69,7 @@ def test_performance_page_shows_scores_proof_weights_and_grid(db, scored):
     assert 'class="bar bar--' in page                                          # strategy weights
     assert "heatmap__cell" in page and re.search(r'heatmap__cell--(pos|neg)" role="cell" style="--pct: \d+%"', page)
     assert "No paper orders have closed" in page
+    assert "What the learner has learned about market structure" in page          # structure weights (learner@2)
 
 
 def test_recommendation_page_explains_the_rating(db, scored):
@@ -97,7 +98,7 @@ def test_reports_are_written_daily_and_weekly_once(db, scored):
     assert reports.run(db, LATER, ds) == []                                    # once per data session / week
     assert reports.run(db, LATER + dt.timedelta(days=1), "2025-06-03") == ["daily"]   # same ISO week: no second weekly
     md = reports.latest_markdown(db, "weekly")
-    for section in ("Learner (learner@1)", "Retros completed since the last report", "Leaderboard — 21 sessions",
+    for section in (f"Learner ({learner.PROFILE.key})", "Retros completed since the last report", "Leaderboard — 21 sessions",
                     "Leaderboard — 126 sessions", "Paper orders (held to exit)", "Safeguards", "Are the algorithms sufficient?"):
         assert section in md
     first = db.performance_reports.find_one({"kind": "daily", "data_session": ds})

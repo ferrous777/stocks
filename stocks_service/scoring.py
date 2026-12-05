@@ -245,6 +245,16 @@ def context_features(view) -> dict:
     return out
 
 
+def learner_context(series: SymbolSeries, d: dt.date) -> dict:
+    """Everything the learner sees about the market at ``d``'s close: ``context_features`` on the usual
+    400-session view, plus the market-structure features (``structure.features``) on a longer view. Both are
+    point-in-time. Live builds, live logging and replay all use this one function."""
+    from . import structure
+    ctx = context_features(series.view_at(d))
+    ctx.update(structure.features(series.view_at(d, lookback=structure.LOOKBACK)))
+    return ctx
+
+
 def strategy_action(direction: str) -> str:
     return direction if direction in SIDES else "abstain"
 
@@ -328,7 +338,7 @@ def log_live_decisions(db: Database, now: dt.datetime, recent_sessions: int = 10
             pos = {s: v for s, v in base.items() if v is not None and v > 0}
             recommenders["base_rate"] = max(pos, key=pos.get) if pos else "abstain"
             series = cache.get(sym) or cache.setdefault(sym, SymbolSeries.from_db(db, sym))
-            ctx = context_features(series.view_at(d)) if series.has_bar(d) else {}
+            ctx = learner_context(series, d) if series.has_bar(d) else {}
             inputs = (run.get("learner_inputs") or {}).get(sym)
             if inputs:   # exactly what the learner saw when it rated this build (see build_outlook)
                 estimates = inputs.get("estimates") or {}
@@ -647,7 +657,7 @@ def replay(db: Database, *, start: dt.date, end: dt.date | None, now: dt.datetim
                 calls[spec.key] = {"direction": dec.direction, "strength": dec.strength}
             recommenders = {f"signal:{k}": strategy_action(v["direction"]) for k, v in calls.items()}
             doc = _decision_doc(d.isoformat(), sym, REPLAY, now, float(view.c[-1]), next(iter(plans.values()))["atr"],
-                                plans, calls, recommenders, cost_doc, context_features(view))
+                                plans, calls, recommenders, cost_doc, learner_context(s, d))
             for hz in list(doc["pending"]):
                 if doc["due"][hz] is None or doc["due"][hz] >= hw[0].isoformat():
                     doc["pending"].remove(hz)

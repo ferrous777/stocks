@@ -83,6 +83,14 @@ Every outlook row carries a `rating` from the recommendation learner (`stocks_se
 - **Scoring.** `stocks_service/scoring.py` logs each recommendation and later joins risk-adjusted rewards at 21, 63 and 126 sessions. A Vowpal Wabbit model per horizon (16 bootstrap members) learns the reward of long, short and abstain from that context.
 - **Fields.** `rating.grade` is A–D from the conviction (the share of members predicting a positive reward). `rating.conviction` is 0–100, and `rating.reasons` lists the features that moved it.
 - **Ranking.** The outlook is ordered by the rating.
+- **Inputs (`learner@2`).** Each strategy's call; the market context (ATR, ADX, returns, volatility, regime); and the market-structure features from `structure.features`. Those features cover:
+  - swing trend per timeframe and disagreement between timeframes;
+  - distance to and touches of the nearest support and resistance;
+  - the latest Fibonacci swing's direction and how much of it has been retraced;
+  - 63/252-session regression deviation, change and R²;
+  - broken trendlines and provisional swings.
+
+  Every resolved reward updates each feature's per-action weight by online gradient descent. `get_scoreboard` → `learner.structure_weights`, and the Performance tab, show what each feature has earned so far. Outcomes are tracked per learner version, so a new version learns from all past outcomes.
 - **Status.**
   - `unproven` until a pre-registered test shows the learner beats the equal-weight ensemble on live data.
   - `proven` once it has.

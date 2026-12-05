@@ -151,6 +151,15 @@ def performance(db: Database, horizon: str, source: str | None) -> dict:
                             "title": f"{key}: following its long calls adds {w['long']['long']:+.3f}, its short calls "
                                      f"{w['short']['short']:+.3f} to the predicted reward"})
         weights.sort(key=lambda x: -x["value"])
+    sweights = []
+    if state and state.get("structure_weights"):
+        from ..structure import FEATURE_LABELS
+        for key, w in state["structure_weights"].items():
+            tilt = w["long"] - w["short"]          # + favours long, - favours short
+            sweights.append({"label": key.removeprefix("ms_").replace("_", " "), "value": tilt,
+                             "title": f"{FEATURE_LABELS.get(key, key)}: at +1 it adds {w['long']:+.3f} to long, "
+                                      f"{w['short']:+.3f} to short, {w['abstain']:+.3f} to abstain"})
+        sweights.sort(key=lambda x: -abs(x["value"]))
     events = list(db.learner_events.find({}, {"_id": 0}).sort("at", -1).limit(20))
     evals = list(db.learner_evaluations.find({}, {"_id": 0, "created_at": 1, "status": 1}).sort("created_at", -1).limit(10))
     report = db.performance_reports.find_one(sort=[("created_at", -1)], projection={"_id": 0, "markdown": 0})
@@ -158,7 +167,8 @@ def performance(db: Database, horizon: str, source: str | None) -> dict:
             "status": (ev or {}).get("status", "unproven"), "proof": (ev or {}).get("horizons") or {},
             "proof_rule": learner.PROOF, "state": state, "trained": (state or {}).get("trained") or {},
             "min_train": learner.MIN_TRAIN, "chart": chart, "compare": COMPARE,
-            "weights": diverging_bars(weights), "heatmap": heatmap(db), "events": events, "evaluations": evals,
+            "weights": diverging_bars(weights), "structure_weights": diverging_bars(sweights[:12], label_w=200),
+            "heatmap": heatmap(db), "events": events, "evaluations": evals,
             "sufficient": bool(proven) if board else None, "report": report,
             "counts": {"live": db.decision_log.count_documents({"source": scoring.LIVE}),
                        "replay": db.decision_log.count_documents({"source": scoring.REPLAY})}}

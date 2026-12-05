@@ -216,7 +216,7 @@ def test_replay_decisions_equal_live_decisions(db, world):  # noqa: F811
     view = uni["NVDA"].view_at(ASOF)
     replayed = {s.key: {"direction": decide(view, s).direction, "strength": decide(view, s).strength} for s in all_specs()}
     assert replayed == live["calls"]
-    assert scoring.context_features(view) == live["context"]
+    assert scoring.learner_context(uni["NVDA"], ASOF) == live["context"]      # incl. market structure
 
 
 def test_scoring_is_a_timed_tick_step():

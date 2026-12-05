@@ -407,6 +407,11 @@ def prediction(db: Database, symbol: str) -> dict:
     return out
 
 
+def _struct_labels() -> dict:
+    from .structure import FEATURE_LABELS
+    return FEATURE_LABELS
+
+
 def market_structure(db: Database, symbol: str, timeframe: str | None = None) -> dict:
     """Full market-structure evidence for one watched ticker (every confirmed pivot with its confirmation
     session, zones, trendlines, Fibonacci swings with alternatives, regression channels); research only."""
@@ -484,7 +489,11 @@ def scoreboard(db: Database, horizon: int) -> dict:
             "learner": {"status": (ev or {}).get("status", "unproven"), "proof": (ev or {}).get("horizons"),
                         "version": state["version"] if state else None,
                         "trained": state["trained"] if state else None,
-                        "strategy_weights": state["weights"] if state else None},
+                        "strategy_weights": state["weights"] if state else None,
+                        # learned per market-structure feature (structure.FEATURE_LABELS), updated by gradient descent
+                        "structure_weights": ({k: {"label": _struct_labels().get(k, k), **v}
+                                               for k, v in state["structure_weights"].items()}
+                                              if state and state.get("structure_weights") else None)},
             "algorithms_sufficient": bool(proven) if rows else None,
             "note": ("No recommendation source is proven good at this horizon yet; candidate algorithms are "
                      "listed in docs/algorithms_backlog.md." if rows and not proven else None)}

@@ -66,6 +66,14 @@ sessions suspends the ratings (fallback).</p>
 learner's predicted reward, averaged over the 1-, 3- and 6-month models. Weights grow while a strategy's calls keep paying and decay when they stop.</p>
 {% else %}<p class="muted">The learner has not learned anything yet.</p>{% endif %}
 
+<h2>What the learner has learned about market structure</h2>
+{% if structure_weights %}{{ ui.bars_svg(structure_weights, "Tilt toward long (+) or short (-) from each market-structure feature") }}
+<p class="muted small prose">Each bar is the learned difference between the predicted reward of going long and of going short when the
+feature is +1 (swing trends, distance to support/resistance, Fibonacci retracement, regression deviation, broken trendlines;
+<code>stocks_service/structure.py</code>). The learner updates these by gradient descent on every resolved 1-, 3- and 6-month
+outcome; features that do not pay drift back to zero. Hover a bar for the long/short/abstain effects.</p>
+{% else %}<p class="muted">Market-structure weights appear after the learner's next update.</p>{% endif %}
+
 <h2>Ticker × session score</h2>
 {% if heatmap.rows %}
 <div class="heatmap" style="grid-template-columns: max-content repeat({{ heatmap.days|length }}, minmax(8px, 18px))" role="table" aria-label="Score of the learner's pick per ticker and session">

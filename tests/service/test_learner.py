@@ -59,7 +59,7 @@ def test_weights_accumulate_toward_what_the_market_rewarded(db):
     out = learner.update(db, NOW)
     assert out["learned"] == 3 * 420 and out["version"] == 1
     assert learner.update(db, NOW)["learned"] == 0                            # each reward is learned once
-    assert db.decision_log.count_documents({"learned": {"$all": list(learner.HORIZONS)}}) == 420
+    assert db.decision_log.count_documents({learner._learned_field(): {"$all": list(learner.HORIZONS)}}) == 420
     st = learner.latest_state(db)
     assert st["trained"] == {h: 420 for h in learner.HORIZONS}
     w = st["weights"]["macd@1"]
@@ -87,7 +87,7 @@ def test_learning_is_deterministic_and_resumable(db, mongo_client):
         _teach(other, 200)
         learner.update(other, NOW)
         other.decision_log.insert_many([d for d in db.decision_log.find({"_id": {"$nin": other.decision_log.distinct("_id")}},
-                                                                        {"learned": 0})])
+                                                                        {"learned_by": 0})])
         learner.update(other, NOW)                                             # two steps instead of one
         twice = learner.latest_state(other)
         probe = {**_doc(5000, "short", {}), "_id": "probe"}
@@ -128,7 +128,8 @@ def _live(db, n_days: int, per_day: int, learned_reward: float, ensemble_reward:
                        "abstain": {"status": "resolved", "reward": -1.0}}
             docs.append({"_id": f"{asof}:S{j}", "asof": asof, "symbol": f"S{j}", "source": "live",
                          "recommenders": {"learned": "long", "signal:ensemble@1": "short"},
-                         "rewards": {h: rewards for h in learner.HORIZONS}, "pending": [], "learned": list(learner.HORIZONS)})
+                         "rewards": {h: rewards for h in learner.HORIZONS}, "pending": [],
+                         "learned_by": {learner._learned_field().split(".", 1)[1]: list(learner.HORIZONS)}})
         d += dt.timedelta(days=1)
     db.decision_log.insert_many(docs)
 
@@ -305,3 +306,66 @@ def test_fallback_suspends_ratings_in_the_outlook(db, world, monkeypatch):  # no
     db.learner_evaluations.insert_one({"created_at": EVENING, "status": "fallback", "horizons": {}})
     o = build.build_outlook(db, now=EVENING + dt.timedelta(minutes=5))
     assert {r["rating"]["status"] for r in o["rows"] if r.get("plan")} == {"fallback"}
+
+
+# --- market structure feeds the learner (structure.features) -----------------------------------------------
+
+def test_structure_features_enter_the_learner_context():
+    doc = {"calls": {}, "context": {"ms_trend_daily": -1.0, "ms_support_atr": 0.4, "ms_reg63_r2": None, "atr_pct": 0.02}}
+    c = learner.context_namespace(doc)
+    assert c["ms_trend_daily"] == -1.0 and c["ms_support_atr"] == 0.4 and "ms_reg63_r2" not in c
+
+
+def test_learner_learns_what_market_structure_was_worth(db):
+    """TEST-ONLY decision log: when the daily structure is up, long paid; when down, short paid; strategies
+    say nothing. Gradient descent must put the weight on the structure feature."""
+    docs = []
+    for i in range(420):
+        up = i % 2 == 0
+        d = _doc(i, "hold", {"long": 0.5 if up else -0.5, "short": -0.5 if up else 0.5, "abstain": -1.0})
+        d["context"] = {"ms_trend_daily": 1.0 if up else -1.0, "ms_support_atr": 0.2}
+        docs.append(d)
+    db.decision_log.insert_many(docs)
+    learner.update(db, NOW)
+    sw = learner.latest_state(db)["structure_weights"]
+    from stocks_service.structure import FEATURE_LABELS
+    assert set(sw) == set(FEATURE_LABELS)
+    assert sw["ms_trend_daily"]["long"] > 0.3 and sw["ms_trend_daily"]["short"] < -0.3     # up -> long pays
+    assert abs(sw["ms_trend_monthly"]["long"]) < 1e-9                                     # never seen: no weight
+    models, state = learner.load_models(db)
+    try:
+        probe = {**_doc(9999, "hold", {}), "_id": "probe", "context": {"ms_trend_daily": -1.0}}
+        r = learner.rate(models, state, probe)
+    finally:
+        models.close()
+    assert r["action"] == "short"
+    top = r["sides"]["short"]["contributions"][0]
+    assert top["feature"] == "ms_trend_daily" and top["label"].startswith("daily swing structure")
+
+
+def test_a_new_learner_version_learns_from_outcomes_an_older_one_consumed(db):
+    _teach(db, 400)
+    db.decision_log.update_many({}, {"$set": {"learned_by.learner@1": list(learner.HORIZONS)}})   # older version
+    assert learner.update(db, NOW)["learned"] == 3 * 400
+
+
+def test_live_replay_and_outlook_share_one_context_with_structure(db, world):  # noqa: F811
+    from stocks_service.research.series import SymbolSeries
+    s = SymbolSeries.from_db(db, "NVDA")
+    d = s.sessions[-1]
+    ctx = scoring.learner_context(s, d)
+    assert {"atr_pct", "adx14"} <= set(ctx)
+    ms = {k: v for k, v in ctx.items() if k.startswith("ms_")}
+    from stocks_service.structure import FEATURE_LABELS
+    assert ms and set(ms) <= set(FEATURE_LABELS) and all(-2 <= v <= 2 for v in ms.values())
+    assert "ms_trend_daily" in ms and "ms_reg63_change" in ms
+    # point-in-time: the context for an earlier day is unchanged when every later bar is deleted
+    early = s.sessions[-30]
+    before = scoring.learner_context(s, early)
+    later = list(db.bars.find({"symbol": "NVDA", "session": {"$gt": dt.datetime.combine(early, dt.time(), UTC)}}))
+    db.bars.delete_many({"_id": {"$in": [b["_id"] for b in later]}})
+    assert scoring.learner_context(SymbolSeries.from_db(db, "NVDA"), early) == before
+    db.bars.insert_many(later)
+    o = build.build_outlook(db, now=EVENING + dt.timedelta(minutes=5))
+    run = db.outlook_runs.find_one({"run_id": o["run_id"]}) if o.get("run_id") else db.outlook_runs.find_one(sort=[("created_at", -1)])
+    assert any(k.startswith("ms_") for k in run["learner_inputs"]["NVDA"]["context"])
