@@ -108,17 +108,32 @@ def test_placement_rules(db, world):
         assert c.post("/api/v1/accounts/real/orders", json=body, headers=H).status_code == 403
     broker.create_paper_account(db, account_id="p", name="P", starting_cash=10_000.0, risk_profile="default@1",
                                 now=EVENING)
+    # strict (the automatic baseline/strategy accounts): every rule refuses, exactly as before
     with pytest.raises(broker.AccountError, match="risk limit"):
         broker.place_order(db, "p", symbol="NVDA", side="long", qty=10_000, idempotency_key="big-order",
-                           decided_by={}, now=EVENING)
+                           decided_by={}, now=EVENING, strict=True)
     with pytest.raises(broker.AccountError, match="window"):
         broker.place_order(db, "p", symbol="NVDA", side="long", qty=1, idempotency_key="too-late",
-                           decided_by={}, now=dt.datetime(2025, 4, 1, 14, tzinfo=UTC))
-    broker.place_order(db, "p", symbol="NVDA", side="long", qty=1, idempotency_key="first-one", decided_by={},
-                       now=EVENING)
+                           decided_by={}, now=dt.datetime(2025, 4, 1, 14, tzinfo=UTC), strict=True)
+    first = broker.place_order(db, "p", symbol="NVDA", side="long", qty=1, idempotency_key="first-one", decided_by={},
+                               now=EVENING)
+    assert first["warnings"] == []
     with pytest.raises(broker.AccountError, match="already has an open order"):
         broker.place_order(db, "p", symbol="NVDA", side="long", qty=1, idempotency_key="second-one",
-                           decided_by={}, now=EVENING)
+                           decided_by={}, now=EVENING, strict=True)
+    assert db.orders.count_documents({"account_id": "p"}) == 1
+    # agents and the owner: the same rules are warnings, and the order is placed
+    second = broker.place_order(db, "p", symbol="NVDA", side="long", qty=1, idempotency_key="second-one",
+                                decided_by={}, now=EVENING)
+    assert any("already has an open order" in w for w in second["warnings"])
+    late = broker.place_order(db, "p", symbol="SPY", side="long", qty=1, idempotency_key="too-late",
+                              decided_by={}, now=dt.datetime(2025, 4, 1, 14, tzinfo=UTC))
+    assert any("placement window had closed" in w for w in late["warnings"])
+    assert late["order"]["eligible_session"].date() == dt.date(2025, 4, 2)       # the next session not yet open
+    big = broker.place_order(db, "p", symbol="INTC", side="long", qty=10_000, idempotency_key="big-order",
+                             decided_by={}, now=EVENING)
+    assert any("risk limit" in w for w in big["warnings"]) and any("qty cut" in w for w in big["warnings"])
+    assert 1 <= big["order"]["qty"] < 10_000 and big["order"]["requested_qty"] == 10_000
     oid = str(db.orders.find_one({"idempotency_key": "first-one"})["_id"])
     assert broker.cancel_order(db, "p", oid, now=EVENING)["status"] == "cancelled"
 
@@ -175,7 +190,10 @@ def test_cluster_cap_counts_holdings_and_open_orders(db, world):
     intc = _row(db, "INTC", "long")["plan"]["entry_limit"]
     with pytest.raises(broker.AccountError, match="cluster_cap\\(group:semis\\)"):
         broker.place_order(db, "p", symbol="INTC", side="long", qty=int(2_000 // intc) + 1,
-                           idempotency_key="intc-second", decided_by={}, now=EVENING)
+                           idempotency_key="intc-second", decided_by={}, now=EVENING, strict=True)
+    res = broker.place_order(db, "p", symbol="INTC", side="long", qty=int(2_000 // intc) + 1,
+                             idempotency_key="intc-second", decided_by={}, now=EVENING)
+    assert any("cluster_cap(group:semis)" in w for w in res["warnings"])
 
 
 def test_shorts_need_a_borrow_rate_and_collateral(db, world):
@@ -197,9 +215,12 @@ def test_shorts_need_a_borrow_rate_and_collateral(db, world):
     free = 1_000.0 - db.orders.find_one({"idempotency_key": "qqq-short-one"})["reservation"]
     too_many = int(free // qqqm) + 1
     assert too_many * qqqm < 1_000.0                  # within the position cap, beyond buying power
-    with pytest.raises(broker.AccountError, match="buying power"):
+    with pytest.raises(broker.AccountError, match="free cash"):
         broker.place_order(db, "small", symbol="INTC", side="short", qty=too_many, idempotency_key="intc-short",
-                           decided_by={}, now=EVENING)
+                           decided_by={}, now=EVENING, strict=True)
+    cut = broker.place_order(db, "small", symbol="INTC", side="short", qty=too_many, idempotency_key="intc-short",
+                             decided_by={}, now=EVENING)
+    assert cut["order"]["qty"] == too_many - 1 and any("qty cut" in w for w in cut["warnings"])   # what cash pays for
 
 
 def test_cancel_validates_ids_and_refuses_real_accounts(db, world):

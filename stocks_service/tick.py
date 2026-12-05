@@ -38,12 +38,17 @@ from .settings import Settings
 from .yahoo import ChartFetcher
 
 
+# Symbols whose prices load each tick: the watch list, plus removed tickers something still needs
+# (paper orders/positions, or the service itself; see mcp_ops.apply_remove).
+PRICED = {"$or": [{"enabled": True}, {"keep_prices": True}]}
+
+
 def _behind(db: Database, now: dt.datetime) -> list[str]:
     """Enabled symbols with history whose last daily bar is older than the last completed session."""
     from .accounts.tickets import last_completed_session
     done = dt.datetime.combine(last_completed_session(now), dt.time(), dt.timezone.utc)
     out = []
-    for d in db.symbols.find({"enabled": True}, {"_id": 1}).sort("_id", 1):   # one indexed lookup per symbol
+    for d in db.symbols.find(PRICED, {"_id": 1}).sort("_id", 1):   # one indexed lookup per symbol
         b = db.bars.find_one({"symbol": d["_id"], "interval": "1d"}, {"session": 1}, sort=[("session", -1)])
         if b and b["session"] < done:
             out.append(d["_id"])
@@ -53,7 +58,9 @@ def _behind(db: Database, now: dt.datetime) -> list[str]:
 def _ingest_all(db: Database, fetcher: ChartFetcher, settings: Settings, now: dt.datetime, pause: float,
                 only: list[str] | None = None) -> dict:
     have = set(db.bars.distinct("symbol", {"interval": "1d"}))
-    targets = [d["_id"] for d in db.symbols.find({"enabled": True}, {"_id": 1}).sort("_id", 1)
+    from .mcp_ops import release_kept_prices
+    release_kept_prices(db)            # removed tickers nothing needs any more stop loading
+    targets = [d["_id"] for d in db.symbols.find(PRICED, {"_id": 1}).sort("_id", 1)
                if d["_id"] in have and (only is None or d["_id"] in only)]
     new_bars, failures = 0, []
     for sym in targets:

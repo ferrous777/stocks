@@ -515,6 +515,8 @@ def score_paper_orders(db: Database, now: dt.datetime) -> dict:
         if o["_id"] in done:
             continue
         log = db.decision_log.find_one({"_id": _doc_id(LIVE, o["outlook_asof"], o["symbol"])}, {"sigma1": 1})
+        if log is None and o.get("sigma1"):
+            log = {"sigma1": o["sigma1"]}    # an agent's custom order carries its own ATR/close at decision
         if log is None:
             skipped += 1   # the decision was never logged (e.g. placed before scoring existed): no sigma at asof
             continue

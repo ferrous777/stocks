@@ -31,10 +31,14 @@ Keep three decisions independent:
 | AI-agent paper experiment | Only the existing authorized AI-agent PAPER account (`paper-agent`). Grades A/B/C are allowed with an explicit contemporary hypothesis, a defensible complete server plan, costs, a time exit and risk checks. **Actually submit when qualified.** Label unvalidated experiments, and never advise copying them into real accounts. |
 
 **Never:** place real orders; buy options or futures; enroll in margin; operate baseline, strategy or
-autonomous accounts (`paper-baseline`, `paper-<strategy>-v<n>`); create a paper account or service; loosen
-an existing stop; force a trade; confirm a watch-list removal on the user's behalf. The standing paper
-authorization applies to this user, this workflow and `paper-agent` only. It does not need daily
-reconfirmation.
+autonomous accounts (`paper-baseline`, `paper-<strategy>-v<n>`); loosen an existing stop; force a trade;
+remove a watch-list ticker the user did not ask to remove. The standing paper authorization applies to this
+user, this workflow and `paper-agent` only. It does not need daily reconfirmation.
+
+**Allowed without asking:** creating your own extra paper account with `create_paper_account` (it gets a
+paired baseline) for a separate experiment, placing your own plans there with `place_custom_paper_order`,
+and every research tool (`backtest`, `run_strategy`, `simulate_trade`, `estimate_odds`, indicators, history).
+Tools never ask for permission; where a rule objects, the result carries `warnings`. Report them.
 
 ## Run sequence
 
