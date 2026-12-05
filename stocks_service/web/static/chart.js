@@ -248,6 +248,9 @@
     var candles = spec.kind === "price" && this.overlays.candles && all.length <= 400 && all[0].h != null;
     var ys = [];
     all.forEach(function (v) { ys.push(v.y); if (candles && v.h != null) { ys.push(v.h); ys.push(v.l); } });
+    // enabled swings use intraday highs/lows: widen the axis so none in range is clipped
+    var swingsShown = spec.kind === "price" && this.structure && this.overlays.pivots ? this.pivotsIn(all[0].x, all[all.length - 1].x) : [];
+    swingsShown.forEach(function (p) { ys.push(p.price); });
     var lo = Math.min.apply(null, ys), hi = Math.max.apply(null, ys);
     if (spec.kind === "pct") { lo = Math.min(lo, 0); hi = Math.max(hi, 0); }
     var pad = (hi - lo) * 0.06 || Math.abs(hi) * 0.05 || 1; lo -= pad; hi += pad;
@@ -338,6 +341,7 @@
         self.tip.appendChild(h("div", { class: "chart-tooltip__title" }, fmtDate(v.d)));
         self.tip.appendChild(h("div", {}, self.label + " " + fmtPrice(v.c)));
         self.tip.appendChild(h("div", { class: "muted" }, fmtPct(v.chg) + " since range start"));
+        self.structureTip(v).forEach(function (line) { self.tip.appendChild(h("div", { class: "small" }, line)); });
       } else {
         var md = rows[0].v.d;
         self.tip.appendChild(h("div", { class: "chart-tooltip__title" }, MONTHS[md.getUTCMonth()] + " " + md.getUTCDate()));
@@ -392,6 +396,38 @@
     this.plot.insertBefore(svg, this.tip);
   };
 
+  // Confirmed and provisional swings whose bar lies in [t0, t1] (ms timestamps).
+  PriceChart.prototype.pivotsIn = function (t0, t1) {
+    var d = (this.structure && this.structure.daily) || {};
+    var inR = function (p) { var t = +parseDate(p.session); return t >= t0 && t <= t1; };
+    return (d.pivots || []).filter(inR).concat((d.provisional_pivots || []).filter(inR));
+  };
+
+  // Tooltip lines for the hovered session from the enabled overlays (the server's values, not recomputed).
+  PriceChart.prototype.structureTip = function (v) {
+    var st = this.structure, ov = this.overlays, out = [];
+    if (!st || !st.daily) return out;
+    var day = fmtDate(v.d), d = st.daily;
+    if (ov.pivots) {
+      (d.pivots || []).forEach(function (p) {
+        if (p.session === day) out.push("Swing " + p.kind + " " + fmtPrice(p.price) + (p.label ? " (" + p.label + ")" : "") + ", confirmed " + p.confirmed_at);
+      });
+      (d.provisional_pivots || []).forEach(function (p) {
+        if (p.session === day) out.push("Provisional swing " + p.kind + " " + fmtPrice(p.price) + ", needs " + p.needs_bars + " more session(s)");
+      });
+    }
+    if (ov.zones && d.zones && d.zones.length) {
+      var z = d.zones.slice().sort(function (a, b) { return Math.abs(a.mid - v.c) - Math.abs(b.mid - v.c); })[0];
+      out.push("Nearest zone " + fmtPrice(z.low) + "–" + fmtPrice(z.high) + " (" + z.touches + " touch" + (z.touches === 1 ? "" : "es") + ", last " + z.last_touch + ")");
+    }
+    if (ov.fib && d.fibonacci && !d.fibonacci.unavailable) {
+      var lv = d.fibonacci.retracements.concat(d.fibonacci.extensions)
+        .sort(function (a, b) { return Math.abs(a.price - v.c) - Math.abs(b.price - v.c); })[0];
+      out.push("Nearest Fibonacci " + (lv.ratio * 100).toFixed(1) + "% at " + fmtPrice(lv.price));
+    }
+    return out;
+  };
+
   // Overlays from the server's market-structure analysis (positions only; values are the server's).
   PriceChart.prototype.drawStructure = function (svg, all, sx, sy, left, top, iw, ih, x0, x1) {
     var st = this.structure, d = st.daily || {}, ov = this.overlays, self = this;
@@ -438,7 +474,7 @@
         t.textContent = (lv.ratio * 100).toFixed(1) + "%";
       });
     }
-    if (ov.pivots && d.pivots) {
+    if (ov.pivots && d.pivots) {   // details for each swing are in the hover tooltip
       d.pivots.filter(function (p) { return inRange(p.session); }).forEach(function (p) {
         var c = el("circle", { cx: sx(+parseDate(p.session)), cy: sy(p.price), r: 3.5,
                                class: "chart-pivot chart-pivot--" + p.kind }, g);

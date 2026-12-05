@@ -54,9 +54,8 @@ def test_pivots_never_use_later_bars_and_never_change_once_confirmed(nvda):
             t = r["timeframes"][tf]
             got = [_strip(p) for p in t["pivots"]]
             assert all(p["confirmed_at"] <= cut for p in got)
-            # exactly the full history's pivots that were confirmed by then, identical in every field
-            last_bar = t["last_completed_bar"]
-            assert got == [p for p in full[tf] if p["confirmed_at"] <= last_bar], (tf, cut)
+            # exactly the full history's pivots confirmed (known) by the cutoff, identical in every field
+            assert got == [p for p in full[tf] if p["confirmed_at"] <= cut], (tf, cut)
             assert all(p["session"] <= cut for p in t["provisional_pivots"])
 
 
@@ -191,3 +190,25 @@ def test_mcp_and_chart_carry_identical_levels(db, world):  # noqa: F811
         assert chart["regression"] == full["regression"]
         hist = json.loads(re.search(r'<script type="application/json" id="price-history">(.*?)</script>', page, re.S).group(1))
         assert len(hist["opens"]) == len(hist["highs"]) == len(hist["lows"]) == len(hist["closes"])
+
+
+def test_a_weekly_pivot_is_confirmed_only_when_its_week_is_known_complete(nvda):
+    t = structure.analyze(nvda, detail=True)["timeframes"]["weekly"]
+    for p in t["pivots"]:
+        assert p["confirmed_at"].weekday() <= 4 and p["confirmed_at"] > p["session"]
+        # the confirmation bar's week ended before confirmed_at: it is the first session of a later ISO week
+        assert p["confirmed_at"].isocalendar()[:2] != p["session"].isocalendar()[:2]
+
+
+def test_fibonacci_ignores_same_bar_and_out_of_order_swings():
+    d = dt.date
+    outside = [{"kind": "low", "price": 90.0, "session": d(2024, 1, 2), "confirmed_at": d(2024, 1, 9)},
+               {"kind": "high", "price": 120.0, "session": d(2024, 2, 1), "confirmed_at": d(2024, 2, 8)},
+               {"kind": "low", "price": 100.0, "session": d(2024, 2, 1), "confirmed_at": d(2024, 2, 8)}]   # same bar
+    f = structure.fibonacci(outside)
+    assert f["anchors"]["from"]["price"] == 90.0 and f["anchors"]["to"]["price"] == 120.0      # the older valid swing
+    gap = [{"kind": "high", "price": 100.0, "session": d(2024, 1, 2), "confirmed_at": d(2024, 1, 9)},
+           {"kind": "low", "price": 110.0, "session": d(2024, 3, 1), "confirmed_at": d(2024, 3, 8)}]      # low above high
+    assert "price order" in structure.fibonacci(gap)["unavailable"]
+    assert all(alt["anchors"]["from"]["session"] != alt["anchors"]["to"]["session"]
+               for alt in [f] + f["alternatives"])

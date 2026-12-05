@@ -51,18 +51,21 @@ FIB_EXTENSIONS = (1.272, 1.618)
 
 @dataclass(frozen=True)
 class Bars:
-    """Completed OHLC bars of one timeframe; ``sessions[i]`` is the last trading session inside bar i."""
+    """Completed OHLC bars of one timeframe. ``sessions[i]`` is the last trading session inside bar i;
+    ``available[i]`` is the first session at which bar i is known to be complete: the same session for daily
+    bars, the first session of the following period for weekly/monthly bars (only then is the period over)."""
     timeframe: str
     sessions: tuple[dt.date, ...]
     o: np.ndarray
     h: np.ndarray
     l: np.ndarray
     c: np.ndarray
+    available: tuple[dt.date, ...] = ()
 
 
 def daily_bars(view: PointInTimeView) -> Bars:
     return Bars("daily", view.sessions, np.asarray(view.o, float), np.asarray(view.h, float),
-                np.asarray(view.l, float), np.asarray(view.c, float))
+                np.asarray(view.l, float), np.asarray(view.c, float), view.sessions)
 
 
 def aggregate(view: PointInTimeView, timeframe: str) -> Bars:
@@ -88,11 +91,14 @@ def aggregate(view: PointInTimeView, timeframe: str) -> Bars:
         if np.all(np.isnan(h)) or np.all(np.isnan(l)) or np.all(np.isnan(c)):
             continue
         first_o = o[~np.isnan(o)][0] if np.any(~np.isnan(o)) else np.nan
-        rows.append((view.sessions[idx[-1]], first_o, np.nanmax(h), np.nanmin(l), c[~np.isnan(c)][-1]))
+        # known complete at the next session (the next period's first); it exists, since the period holding
+        # asof is excluded and always comes later
+        rows.append((view.sessions[idx[-1]], first_o, np.nanmax(h), np.nanmin(l), c[~np.isnan(c)][-1],
+                     view.sessions[idx[-1] + 1]))
     if not rows:
-        return Bars(timeframe, (), *(np.array([], float) for _ in range(4)))
-    s, o, h, l, c = zip(*rows)
-    return Bars(timeframe, tuple(s), *(np.asarray(x, float) for x in (o, h, l, c)))
+        return Bars(timeframe, (), *(np.array([], float) for _ in range(4)), ())
+    s, o, h, l, c, av = zip(*rows)
+    return Bars(timeframe, tuple(s), *(np.asarray(x, float) for x in (o, h, l, c)), tuple(av))
 
 
 # --- pivots ------------------------------------------------------------------------------------------------
@@ -119,7 +125,7 @@ def pivots(bars: Bars, k: int) -> tuple[list[dict], list[dict]]:
         for kind, ok, price in (("high", _is_high(bars.h, i, k), bars.h[i]), ("low", _is_low(bars.l, i, k), bars.l[i])):
             if ok:
                 out.append({"kind": kind, "session": bars.sessions[i], "price": float(price), "index": i,
-                            "confirmed_at": bars.sessions[i + k]})
+                            "confirmed_at": bars.available[i + k]})   # when bar i+k became known
     prov = []
     for i in range(max(k, n - k), n):
         after_h, after_l = bars.h[i + 1:], bars.l[i + 1:]
@@ -213,11 +219,12 @@ def trendlines(bars: Bars, confirmed: list[dict]) -> dict:
         (a, b) = pts
         slope = (np.log(b["price"]) - np.log(a["price"])) / (b["index"] - a["index"])
         line = lambda i: np.log(a["price"]) + slope * (i - a["index"])      # noqa: E731
-        start = bars.sessions.index(b["confirmed_at"])
+        # only bars known after the second anchor was confirmed can break the line
+        start = next((i for i, av in enumerate(bars.available) if av > b["confirmed_at"]), len(bars.sessions))
         broken = None
         for i in range(start, len(bars.sessions)):
             if (kind == "low" and lc[i] < line(i)) or (kind == "high" and lc[i] > line(i)):
-                broken = bars.sessions[i]
+                broken = {"bar": bars.sessions[i], "known_at": bars.available[i]}
                 break
         last = len(bars.sessions) - 1
         out[name] = {"anchors": [{"session": q["session"], "price": q["price"]} for q in pts],
@@ -241,10 +248,18 @@ def zigzag(confirmed: list[dict]) -> list[dict]:
     return out
 
 
+def _valid_swing(a: dict, b: dict) -> bool:
+    """A swing needs two different bars (one outside bar's high and low do not say which came first) and
+    prices in the swing's order: a low below the high it rises to, a high above the low it falls to."""
+    if a["session"] == b["session"]:
+        return False
+    return a["price"] < b["price"] if b["kind"] == "high" else a["price"] > b["price"]
+
+
 def _swings(confirmed: list[dict]) -> list[tuple[dict, dict]]:
-    """Consecutive (earlier, later) zigzag points, newest first: each is a completed swing."""
+    """Consecutive (earlier, later) zigzag points that form a valid swing (see ``_valid_swing``), newest first."""
     z = zigzag(confirmed)
-    return [(z[j - 1], z[j]) for j in range(len(z) - 1, 0, -1)]
+    return [(z[j - 1], z[j]) for j in range(len(z) - 1, 0, -1) if _valid_swing(z[j - 1], z[j])]
 
 
 def fibonacci(confirmed: list[dict], alternatives: int = 2) -> dict:
@@ -254,7 +269,7 @@ def fibonacci(confirmed: list[dict], alternatives: int = 2) -> dict:
     are listed as alternatives so no anchor pair is picked by fit."""
     sw = _swings(confirmed)
     if not sw:
-        return {"unavailable": "needs a confirmed swing high and swing low"}
+        return {"unavailable": "needs a confirmed swing high and swing low on different bars, in price order"}
 
     def levels(a, b):
         lo, hi = (a, b) if a["kind"] == "low" else (b, a)
