@@ -39,7 +39,7 @@ def _retros(db: Database, since: dt.datetime | None, now: dt.datetime) -> dict:
 def build(db: Database, now: dt.datetime, kind: str, data_session: str | None = None) -> dict:
     prev = db.performance_reports.find_one({"kind": kind}, sort=[("created_at", -1)])
     since = prev["created_at"] if prev else None
-    ev = db.learner_evaluations.find_one(sort=[("created_at", -1)]) or {}
+    ev = learner.latest_evaluation(db) or {}
     state = learner.latest_state(db) or {}
     boards = {h: scoring.ledger(db, h) for h in learner.HORIZONS}
     proven = sorted({r["recommender"] for b in boards.values() for r in b if r["verdict"] == "proven_good"})

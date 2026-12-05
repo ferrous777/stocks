@@ -460,7 +460,7 @@ def recommendation(db: Database, symbol: str, side: str, recent: int = 30) -> di
         m = ((d.get("mark") or {}).get(side) or {})
         entry["mark_now"] = m.get("reward")
         history.append(entry)
-    ev = db.learner_evaluations.find_one(sort=[("created_at", -1)], projection={"_id": 0})
+    ev = learner.latest_evaluation(db, {"_id": 0})
     return {"symbol": sym, "side": side, "asof": o["asof"], "rating": row.get("rating"),
             "evidence_grade": row["grade"],
             "prediction": ({"blended_score": detail["score"], "member_spread": detail["spread"],
@@ -481,7 +481,7 @@ def scoreboard(db: Database, horizon: int) -> dict:
         raise ValueError(f"horizon must be one of {scoring.HORIZONS}")
     rows = scoring.ledger(db, str(horizon))
     live = scoring.ledger(db, str(horizon), source=scoring.LIVE)
-    ev = db.learner_evaluations.find_one(sort=[("created_at", -1)], projection={"_id": 0})
+    ev = learner.latest_evaluation(db, {"_id": 0})
     state = learner.latest_state(db)
     proven = [r["recommender"] for r in rows if r["verdict"] == "proven_good"]
     return {"horizon": horizon, "profile": scoring.PROFILE.key, "all": rows, "live_only": live,

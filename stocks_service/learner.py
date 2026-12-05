@@ -216,7 +216,7 @@ def _paper_recent(db: Database, symbol: str, asof: str, window: int = 63) -> flo
 
 
 def _boost(db: Database, now: dt.datetime) -> float:
-    ev = db.learner_events.find_one({"type": "drift", "until": {"$gt": now}})
+    ev = db.learner_events.find_one({"type": "drift", "until": {"$gt": now}, "profile": PROFILE.key})
     return 2.0 if ev else 1.0
 
 
@@ -230,7 +230,9 @@ def update(db: Database, now: dt.datetime, limit: int = 200_000) -> dict:
     """Learn from every newly resolved (decision, horizon), in the order the rewards became known."""
     todo = []
     for h in HORIZONS:
-        q = {f"rewards.{h}.abstain.status": "resolved", _learned_field(): {"$ne": h}}
+        q = {f"rewards.{h}.abstain.status": "resolved", _learned_field(): {"$ne": h},
+             # live records keep the frozen snapshot the rating used; replayed ones must carry the current inputs
+             "$or": [{"source": scoring.LIVE}, {"context_version": scoring.CONTEXT_VERSION}]}
         for doc in db.decision_log.find(q).sort([(f"due.{h}", 1), ("asof", 1), ("symbol", 1)]).limit(limit):
             rewards = {a: doc["rewards"][h][a]["reward"] for a in scoring.ACTIONS
                        if (doc["rewards"][h].get(a) or {}).get("status") == "resolved"}
@@ -427,7 +429,8 @@ def evaluate(db: Database, now: dt.datetime) -> dict:
         per_day: dict[str, list[float]] = {}
         n = 0
         for doc in db.decision_log.find({"source": scoring.LIVE, f"rewards.{h}": {"$exists": True},
-                                         "recommenders.learned": {"$exists": True}}).sort("asof", 1):
+                                         "recommenders.learned": {"$exists": True},
+                                         "learner_profile": PROFILE.key}).sort("asof", 1):   # this version's picks only
             a = scoring.recommender_reward(doc, "learned", h)
             b = scoring.recommender_reward(doc, PROOF["baseline"], h)
             if a is None or b is None:
@@ -452,7 +455,7 @@ def evaluate(db: Database, now: dt.datetime) -> dict:
     statuses = [r["status"] for r in out.values()]
     overall = ("fallback" if "disproven" in statuses else "proven" if "proven" in statuses else "unproven")
     doc = {"created_at": now, "profile": PROFILE.key, "horizons": out, "status": overall, "proof": PROOF}
-    prev = db.learner_evaluations.find_one(sort=[("created_at", -1)])
+    prev = latest_evaluation(db)
     db.learner_evaluations.insert_one(doc)
     if prev is None or prev.get("status") != overall:
         _notify(db, now, f"learner_{overall}", f"The recommendation learner is now {overall}.", doc)
@@ -465,9 +468,11 @@ def detect_drift(db: Database, now: dt.datetime, delta: float = 0.05, threshold:
 
     Incremental: only rewards joined since the last run are consumed (cursor and statistics persist in
     ``learner_drift``), and the statistics reset after an alarm, so only new evidence can raise another."""
-    st = db.learner_drift.find_one({"_id": "ph21"}) or {"_id": "ph21", "cursor": None, "n": 0, "m": 0.0, "cum": 0.0,
-                                                         "low": 0.0}
-    q = {"source": scoring.LIVE, "rewards.21.resolved_at": {"$exists": True}, "learned_prediction": {"$exists": True}}
+    key = f"ph21:{PROFILE.key}"                 # per learner version: an older version's errors are not ours
+    st = db.learner_drift.find_one({"_id": key}) or {"_id": key, "cursor": None, "n": 0, "m": 0.0, "cum": 0.0,
+                                                      "low": 0.0}
+    q = {"source": scoring.LIVE, "rewards.21.resolved_at": {"$exists": True}, "learned_prediction": {"$exists": True},
+         "learner_profile": PROFILE.key}
     if st["cursor"] is not None:
         q["rewards.21.resolved_at"] = {"$gt": st["cursor"]}
     fired = False
@@ -492,11 +497,11 @@ def detect_drift(db: Database, now: dt.datetime, delta: float = 0.05, threshold:
             today = sessions.exchange_date(now)
             start = today if sessions.is_session(today) else sessions.next_session(today)
             until = dt.datetime.combine(sessions.session_after_n(start, BOOST_SESSIONS), dt.time(23, 59), dt.timezone.utc)
-            db.learner_events.insert_one({"type": "drift", "at": now, "until": until,
+            db.learner_events.insert_one({"type": "drift", "at": now, "until": until, "profile": PROFILE.key,
                                           "detail": "prediction error rose (Page-Hinkley); new rewards count double"})
             _notify(db, now, "learner_drift", "Recommendation learner: market drift detected; adapting faster for "
                                               f"{BOOST_SESSIONS} sessions.", {"until": until.date().isoformat()})
-    db.learner_drift.replace_one({"_id": "ph21"}, st, upsert=True)
+    db.learner_drift.replace_one({"_id": key}, st, upsert=True)
     if fired:
         return {"status": "drift", "consumed": seen}
     return {"status": "stable" if st["n"] >= min_n else "insufficient", "consumed": seen, "n": st["n"]}
@@ -513,8 +518,13 @@ def _notify(db: Database, now: dt.datetime, kind: str, message: str, detail: dic
         pass
 
 
+def latest_evaluation(db: Database, projection: dict | None = None) -> dict | None:
+    """The latest proof evaluation of the current learner version (an older version's proof never carries over)."""
+    return db.learner_evaluations.find_one({"profile": PROFILE.key}, projection, sort=[("created_at", -1)])
+
+
 def current_status(db: Database) -> str:
-    ev = db.learner_evaluations.find_one(sort=[("created_at", -1)])
+    ev = latest_evaluation(db)
     return ev["status"] if ev else "unproven"
 
 

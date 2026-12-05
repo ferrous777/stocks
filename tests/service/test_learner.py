@@ -27,7 +27,7 @@ def _doc(i: int, macd: str, rewards: dict, asof: str | None = None, source: str 
     resolved = {a: {"status": "resolved", "reward": r} for a, r in rewards.items()}
     return {"_id": f"{asof}:T{i}", "asof": asof, "symbol": f"T{i}", "source": source, "calls": calls, "context": {},
             "plans": {"long": {}, "short": {}}, "recommenders": {"signal:macd@1": scoring.strategy_action(macd)},
-            "due": {h: asof for h in learner.HORIZONS}, "pending": [],
+            "due": {h: asof for h in learner.HORIZONS}, "pending": [], "context_version": scoring.CONTEXT_VERSION,
             "rewards": {h: dict(resolved) for h in learner.HORIZONS}}
 
 
@@ -127,6 +127,7 @@ def _live(db, n_days: int, per_day: int, learned_reward: float, ensemble_reward:
                        "short": {"status": "resolved", "reward": ensemble_reward + 0.01 * ((i * j) % 3 - 1)},
                        "abstain": {"status": "resolved", "reward": -1.0}}
             docs.append({"_id": f"{asof}:S{j}", "asof": asof, "symbol": f"S{j}", "source": "live",
+                         "learner_profile": learner.PROFILE.key,
                          "recommenders": {"learned": "long", "signal:ensemble@1": "short"},
                          "rewards": {h: rewards for h in learner.HORIZONS}, "pending": [],
                          "learned_by": {learner._learned_field().split(".", 1)[1]: list(learner.HORIZONS)}})
@@ -173,7 +174,7 @@ def _drift_docs(db, start: int, n: int, err_fn, t0=dt.datetime(2026, 2, 1, tzinf
     docs = []
     for i in range(start, start + n):
         asof = (dt.date(2026, 1, 1) + dt.timedelta(days=i)).isoformat()
-        docs.append({"_id": f"{asof}:Z", "asof": asof, "symbol": "Z", "source": "live",
+        docs.append({"_id": f"{asof}:Z", "asof": asof, "symbol": "Z", "source": "live", "learner_profile": learner.PROFILE.key,
                      "recommenders": {"learned": "long"}, "learned_prediction": 0.1,
                      "rewards": {"21": {"long": {"status": "resolved", "reward": 0.1 + err_fn(i)},
                                         "resolved_at": t0 + dt.timedelta(hours=i)}}, "pending": []})
@@ -267,12 +268,14 @@ def test_a_cached_outlook_follows_the_current_learner_status(db, world, monkeypa
     json.dumps(served, default=str)
     with TestClient(create_app(_settings(), db=db)) as c:
         assert c.get("/api/v1/outlook", headers={"X-API-Key": "k"}).status_code == 200
-    db.learner_evaluations.insert_one({"created_at": EVENING + dt.timedelta(hours=1), "status": "fallback", "horizons": {}})
+    db.learner_evaluations.insert_one({"created_at": EVENING + dt.timedelta(hours=1), "status": "fallback", "horizons": {},
+                                       "profile": learner.PROFILE.key})
     served = build.latest_outlook(db)                                              # same cached build, no rebuild
     assert {r["rating"]["status"] for r in served["rows"] if r.get("plan")} == {"fallback"}
     stored = db.outlook_runs.find_one({"_id": built["_id"]})
     assert any(r["rating"]["status"] == "unproven" for r in stored["rows"])        # the immutable record is kept
-    db.learner_evaluations.insert_one({"created_at": EVENING + dt.timedelta(hours=2), "status": "proven", "horizons": {}})
+    db.learner_evaluations.insert_one({"created_at": EVENING + dt.timedelta(hours=2), "status": "proven", "horizons": {},
+                                       "profile": learner.PROFILE.key})
     assert any(r["rating"]["status"] == "proven" for r in build.latest_outlook(db)["rows"])
 
 
@@ -303,7 +306,8 @@ def test_fallback_suspends_ratings_in_the_outlook(db, world, monkeypatch):  # no
     scoring.replay(db, start=dt.date(2023, 1, 3), end=None, now=EVENING, log=None, symbols=["NVDA", "SPY"])
     monkeypatch.setattr(learner, "MIN_TRAIN", 100)
     learner.update(db, EVENING)
-    db.learner_evaluations.insert_one({"created_at": EVENING, "status": "fallback", "horizons": {}})
+    db.learner_evaluations.insert_one({"created_at": EVENING, "status": "fallback", "horizons": {},
+                                       "profile": learner.PROFILE.key})
     o = build.build_outlook(db, now=EVENING + dt.timedelta(minutes=5))
     assert {r["rating"]["status"] for r in o["rows"] if r.get("plan")} == {"fallback"}
 
@@ -369,3 +373,42 @@ def test_live_replay_and_outlook_share_one_context_with_structure(db, world):  #
     o = build.build_outlook(db, now=EVENING + dt.timedelta(minutes=5))
     run = db.outlook_runs.find_one({"run_id": o["run_id"]}) if o.get("run_id") else db.outlook_runs.find_one(sort=[("created_at", -1)])
     assert any(k.startswith("ms_") for k in run["learner_inputs"]["NVDA"]["context"])
+
+
+
+def test_a_new_learner_version_does_not_inherit_the_old_proof(db):
+    """learner@1's live picks and its "proven" evaluation must not make learner@2 proven (or suspended)."""
+    db.learner_evaluations.insert_one({"created_at": NOW, "profile": "learner@1", "status": "proven", "horizons": {}})
+    assert learner.current_status(db) == "unproven"
+    docs = []
+    for i in range(80):
+        asof = (dt.date(2025, 1, 1) + dt.timedelta(days=i)).isoformat()
+        for j in range(5):
+            r = {"long": {"status": "resolved", "reward": 0.5}, "short": {"status": "resolved", "reward": -0.5},
+                 "abstain": {"status": "resolved", "reward": -1.0}}
+            docs.append({"_id": f"{asof}:O{j}", "asof": asof, "symbol": f"O{j}", "source": "live",
+                         "learner_profile": "learner@1", "recommenders": {"learned": "long", "signal:ensemble@1": "short"},
+                         "rewards": {h: r for h in learner.HORIZONS}, "pending": []})
+    db.decision_log.insert_many(docs)
+    ev = learner.evaluate(db, NOW)
+    assert ev["profile"] == learner.PROFILE.key and ev["status"] == "unproven"
+    assert all(r["records"] == 0 for r in ev["horizons"].values())
+
+
+def test_replayed_records_are_refreshed_to_the_current_inputs_before_learning(db, world):  # noqa: F811
+    """Old replay records (no market-structure inputs) are not learned from; re-running replay recomputes their
+    point-in-time context, keeps their rewards, and then they are learned."""
+    scoring.replay(db, start=dt.date(2023, 1, 3), end=dt.date(2023, 6, 30), now=EVENING, log=None, symbols=["NVDA"])
+    ids = [d["_id"] for d in db.decision_log.find({"source": scoring.REPLAY, "rewards.21.abstain.status": "resolved"})]
+    assert ids
+    before = {d["_id"]: d["rewards"] for d in db.decision_log.find({"_id": {"$in": ids}})}
+    for d in db.decision_log.find({"_id": {"$in": ids}}):          # make them look like pre-upgrade records
+        old = {k: v for k, v in d["context"].items() if not k.startswith("ms_")}
+        db.decision_log.update_one({"_id": d["_id"]}, {"$set": {"context": old}, "$unset": {"context_version": ""}})
+    assert learner.update(db, EVENING)["learned"] == 0
+    scoring.replay(db, start=dt.date(2023, 1, 3), end=dt.date(2023, 6, 30), now=EVENING, log=None, symbols=["NVDA"])
+    after = {d["_id"]: d for d in db.decision_log.find({"_id": {"$in": ids}})}
+    assert all(any(k.startswith("ms_") for k in d["context"]) for d in after.values())
+    assert all(d["context_version"] == scoring.CONTEXT_VERSION for d in after.values())
+    assert {k: d["rewards"] for k, d in after.items()} == before                        # rewards untouched
+    assert learner.update(db, EVENING)["learned"] > 0
