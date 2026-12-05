@@ -715,7 +715,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
         """Backtest one algorithm with the production backtester: next-session limit entries at
         close - entry_atr x ATR(14), stop stop_atr x ATR and target target_atr x ATR away, a 126-session time
         exit, the market cost profile, borrow, dividends and T-bill interest on cash. symbols defaults to the
-        whole tradable universe (max 30); at most 12 years per run. Returns CAGR, Sharpe, Sortino, drawdown,
+        whole tradable universe (max 100); at most 12 years per run. Returns CAGR, Sharpe, Sortino, drawdown,
         trades, win rate, exposure, turnover and comparisons (with bootstrap CIs) against cash, SPY, QQQ(M) and
         an equal-weight universe, plus sample trades and month-end equity. Runs that use the sealed holdout are
         allowed and carry a warning ("holdout_used")."""

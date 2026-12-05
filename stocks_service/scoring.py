@@ -537,7 +537,7 @@ def score_paper_orders(db: Database, now: dt.datetime) -> dict:
         held = len(sessions.sessions_between(fs, xs))
         sigma = log["sigma1"] * math.sqrt(max(1, held))
         excess = net - _irx_rate(irx, d) * (xs - fs).days / 360
-        bars = series.bars_after(d, held + 2)
+        bars = series.bars_after(d, len(sessions.sessions_between(d, xs)) + 2)   # covers late (rolled) fills
         mae = max_adverse_excursion(o["side"], o["fill_price"], bars, fs, xs, o["exit_price"])
         u = utility(excess, mae, sigma)
         try:

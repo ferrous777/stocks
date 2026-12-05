@@ -33,7 +33,9 @@ def account_id_for(strategy_key: str) -> str:
 
 
 def _template(db: Database) -> tuple[dict | None, str | None]:
-    bases = list(db.accounts.find({"kind": "paper", "policy": baseline.POLICY_ID}).sort("_id", 1).limit(2))
+    # the service's canonical baseline; agents' experiment baselines (experiment_of) are not templates
+    bases = list(db.accounts.find({"kind": "paper", "policy": baseline.POLICY_ID, "experiment_of": {"$exists": False}})
+                 .sort("_id", 1).limit(2))
     if not bases:
         return None, "no baseline paper account to copy capital, risk and cost profiles from"
     if len(bases) > 1:

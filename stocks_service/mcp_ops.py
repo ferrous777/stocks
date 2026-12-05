@@ -193,9 +193,19 @@ def release_kept_prices(db: Database) -> list[str]:
     """Stop loading prices for removed tickers that nothing needs any more (run by the tick)."""
     out = []
     for d in db.symbols.find({"enabled": False, "keep_prices": True}, {"_id": 1}):
-        if not needs_prices(db, d["_id"]):
-            db.symbols.update_one({"_id": d["_id"], "enabled": False}, {"$unset": {"keep_prices": ""}})
-            out.append(d["_id"])
+        sym = d["_id"]
+
+        def txn(session, sym=sym):
+            # Check and release together; order placement writes the symbol document in its own transaction,
+            # so a concurrent new order conflicts with this one and the retry sees it.
+            if needs_prices(db, sym, session):
+                return False
+            db.symbols.update_one({"_id": sym, "enabled": False}, {"$set": {"keep_prices": False}}, session=session)
+            return True
+
+        with db.client.start_session() as s:
+            if s.with_transaction(txn):
+                out.append(sym)
     return out
 
 
@@ -441,16 +451,20 @@ def create_paper_account(db: Database, *, account_id: str, name: str, starting_c
     base_id = f"{account_id}-baseline"
     if db.accounts.find_one({"_id": {"$in": [account_id, base_id]}}):
         raise OpError(f"{account_id} (or {base_id}) already exists; choose another account_id")
+    made_base = False
     try:
         if with_baseline:
             broker.create_paper_account(db, account_id=base_id, name=f"{name} (baseline)", starting_cash=starting_cash,
                                         risk_profile=risk_profile, cost_profile=cost["_id"], policy="baseline_v1@1", now=now)
+            made_base = True
+            # an experiment's yardstick, not the service's canonical baseline (strategy accounts copy that one)
+            db.accounts.update_one({"_id": base_id}, {"$set": {"experiment_of": account_id}})
         acc = broker.create_paper_account(db, account_id=account_id, name=name, starting_cash=starting_cash,
                                           risk_profile=risk_profile, cost_profile=cost["_id"], policy="agent", now=now,
                                           paired_baseline=base_id if with_baseline else None)
     except (AccountError, NotFound) as e:
-        if with_baseline:
-            db.accounts.delete_one({"_id": base_id, "kind": "paper"})
+        if made_base:          # only undo what this call created (a concurrent creator may own the other one)
+            db.accounts.delete_one({"_id": base_id, "kind": "paper", "experiment_of": account_id})
             db.ledger_events.delete_many({"account_id": base_id})
         raise OpError(str(e)) from None
     db.accounts.update_one({"_id": account_id}, {"$set": {"created_by": created_by}})

@@ -120,13 +120,17 @@ def test_pause_blocks_new_entries_only(db, world, monkeypatch):  # noqa: F811
     served = build.latest_outlook(db)                       # built before the pause: demoted when served
     r = next(x for x in served["rows"] if x["symbol"] == row["symbol"] and x["side"] == row["side"])
     assert r["source"] != f"signal:{key}" and "paused" in r["reasons"][-1]
-    # A new order on that row is now a base-rate (or refused) order: never one sourced from the paused version.
+    # The automatic (strict) policies never take a new entry sourced from the paused version: base rate or refused.
     try:
         after = broker.place_order(db, "p", symbol=row["symbol"], side=row["side"], qty=1,
-                                   idempotency_key="after-pause", decided_by={}, now=EVENING)["order"]
+                                   idempotency_key="after-pause", decided_by={}, now=EVENING, strict=True)["order"]
         assert after["source"] == "base_rate"
     except broker.AccountError:
         pass
+    # Agents and the owner are warned instead and may still use the paused version's plan.
+    warned = broker.place_order(db, "p", symbol=row["symbol"], side=row["side"], qty=1,
+                                idempotency_key="after-pause-agent", decided_by={}, now=EVENING)
+    assert warned["order"]["source"] == f"signal:{key}" and any("paused" in w for w in warned["warnings"])
     o = build.build_outlook(db, now=EVENING + dt.timedelta(seconds=2))
     assert not any(r["source"] == f"signal:{key}" for r in o["rows"])                   # no new estimates from it
 

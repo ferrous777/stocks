@@ -298,6 +298,7 @@ def test_removed_symbols_keep_prices_while_paper_orders_need_them(db, world):  #
     broker.create_paper_account(db, account_id="agent", name="A", starting_cash=100_000.0, risk_profile="default@1",
                                 now=EVENING)
     mcp_ops.apply_remove(db, "INTC", EVENING)
+    mcp_ops.apply_remove(db, "QQQ", EVENING)
     assert db.symbols.find_one({"_id": "INTC"})["keep_prices"] is False
     # an order on a removed ticker is placed (with a warning) and its prices resume loading
     res = broker.place_order(db, "agent", symbol="INTC", side="long", qty=1, idempotency_key="agent-intc-1",
@@ -305,7 +306,7 @@ def test_removed_symbols_keep_prices_while_paper_orders_need_them(db, world):  #
     assert any("not on the watch list" in w for w in res["warnings"])
     assert db.symbols.find_one({"_id": "INTC"})["keep_prices"] is True
     with pytest.raises(broker.AccountError, match="not on the watch list"):        # strict policies still refuse
-        broker.place_order(db, "agent", symbol="INTC", side="short", qty=1, idempotency_key="agent-intc-2",
+        broker.place_order(db, "agent", symbol="QQQ", side="long", qty=1, idempotency_key="agent-qqq-2",
                            decided_by={}, now=EVENING, strict=True)
     # once nothing needs them, the tick stops loading them
     assert mcp_ops.release_kept_prices(db) == []

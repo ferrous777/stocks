@@ -58,7 +58,7 @@ def test_custom_orders_use_the_agents_levels_under_the_same_rules(db, world, at_
         again, _ = _call(c, "place_custom_paper_order", **IDENT, **base, qty=10, idempotency_key="claude-nvda-1")
         assert again["replayed"] is True
         res, _ = _call(c, "place_custom_paper_order", **IDENT, **base, qty=10, idempotency_key="claude-nvda-2")
-        assert any("open order or position" in w for w in res["warnings"])         # warned, not refused
+        assert any("open long order or position" in w for w in res["warnings"])    # warned, not refused
         res, _ = _call(c, "place_custom_paper_order", **IDENT, **{**base, "symbol": "SPY", "stop": base["target"]},
                        qty=1, idempotency_key="claude-spy-1")
         assert "stop < entry < target" in res["rejected"]                            # levels validated
@@ -172,3 +172,89 @@ def test_data_indicators_and_reports(db, world):  # noqa: F811
         assert sh["records"] and sh["records"][0]["symbol"] == "NVDA"
         msg, err = _call(c, "get_price_history", **IDENT, symbol="ZZZZ")
         assert err and "not on the watch list" in msg
+
+
+# --- review regressions -----------------------------------------------------------------------------------
+
+def test_a_late_order_rolls_to_a_later_session_and_still_executes(db, world):  # noqa: F811
+    broker.create_paper_account(db, account_id="p", name="P", starting_cash=100_000.0, risk_profile="default@1",
+                                now=EVENING)
+    late = broker.place_order(db, "p", symbol="SPY", side="long", qty=1, idempotency_key="late-spy-1",
+                              decided_by={}, now=dt.datetime(2025, 4, 1, 14, tzinfo=dt.timezone.utc))
+    assert late["order"]["eligible_session"].date() == dt.date(2025, 4, 2)
+    db.bars.insert_many(world)
+    out = broker.process_account(db, "p", LATER)
+    assert out["stalled"] is None and out["processed"][-1] == "2025-06-02"          # no data-gap stall
+    o = db.orders.find_one({"idempotency_key": "late-spy-1"})
+    assert o["status"] in ("filled", "closed", "not_filled")
+    if o.get("fill_session"):
+        assert o["fill_session"].date() == dt.date(2025, 4, 2)                     # fills on its own session
+
+
+def test_opposite_positions_in_one_ticker_are_refused_as_an_accounting_limit(db, world):  # noqa: F811
+    broker.create_paper_account(db, account_id="p", name="P", starting_cash=100_000.0, risk_profile="default@1",
+                                now=EVENING)
+    broker.place_order(db, "p", symbol="QQQ", side="long", qty=1, idempotency_key="qqq-long-1", decided_by={}, now=EVENING)
+    with pytest.raises(broker.AccountError, match="cannot be held alongside"):
+        broker.place_order(db, "p", symbol="QQQ", side="short", qty=1, idempotency_key="qqq-short-1", decided_by={},
+                           now=EVENING)
+
+
+def test_impossible_orders_are_errors_not_warnings(db, world, at_evening):  # noqa: F811
+    db.symbols.update_one({"_id": "QQQM"}, {"$set": {"asset_class": "mutual_fund", "tradable": False}})
+    with _client(db) as c:
+        _call(c, "create_paper_account", **IDENT, account_id="claude-1", name="C")
+        res, _ = _call(c, "place_custom_paper_order", **IDENT, account_id="claude-1", symbol="QQQM", side="long", qty=1,
+                       entry_limit=200, stop=190, target=220, idempotency_key="fund-order-1", rationale="nav fund")
+        assert "cannot simulate limit fills" in res["rejected"]
+        res, _ = _call(c, "place_custom_paper_order", **IDENT, account_id="claude-1", symbol="SPY", side="long", qty=1,
+                       entry_limit=0, stop=-1, target=1, idempotency_key="zero-order-1", rationale="bad prices")
+        assert "positive prices" in res["rejected"]
+        msg, err = _call(c, "simulate_trade", **IDENT, symbol="SPY", side="long", entry_limit=0, stop=-1, target=1,
+                         decided="2023-06-01")
+        assert err and "positive prices" in msg
+        msg, err = _call(c, "get_indicators", **IDENT, symbol="NVDA", asof="2030-01-01")
+        assert err and "future" in msg
+        msg, err = _call(c, "get_indicators", **IDENT, symbol="NVDA", asof="1990-01-02")
+        assert err and "no bars on or before" in msg
+
+
+def test_paused_sources_warn_and_keep_their_own_plan(db, world):  # noqa: F811
+    from stocks_service.outlook import build
+    raw = db.outlook_runs.find_one(sort=[("created_at", -1)])
+    i, row = next((i, r) for i, r in enumerate(raw["rows"]) if r.get("plan"))
+    row["source"] = "signal:macd@1"                    # a strategy-sourced row in the stored build
+    db.outlook_runs.update_one({"_id": raw["_id"]}, {"$set": {f"rows.{i}.source": row["source"]}})
+    db.strategy_versions.update_one({"_id": row["source"].removeprefix("signal:")}, {"$set": {"status": "paused"}},
+                                    upsert=True)
+    assert next(r for r in build.latest_outlook(db)["rows"]
+                if r["symbol"] == row["symbol"] and r["side"] == row["side"])["source"] != row["source"]   # demoted
+    broker.create_paper_account(db, account_id="p", name="P", starting_cash=100_000.0, risk_profile="default@1",
+                                now=EVENING)
+    res = broker.place_order(db, "p", symbol=row["symbol"], side=row["side"], qty=1, idempotency_key="paused-src-1",
+                             decided_by={}, now=EVENING)
+    assert any("paused or retired" in w for w in res["warnings"]) and res["order"]["source"] == row["source"]
+
+
+def test_an_experiment_baseline_does_not_break_strategy_account_provisioning(db, world, at_evening):  # noqa: F811
+    from stocks_service.paper import strategy_accounts
+    broker.create_paper_account(db, account_id="paper-baseline", name="Baseline", starting_cash=100_000.0,
+                                risk_profile="default@1", policy="baseline_v1@1", now=EVENING)
+    with _client(db) as c:
+        _call(c, "create_paper_account", **IDENT, account_id="claude-1", name="C")
+    assert db.accounts.find_one({"_id": "claude-1-baseline"})["experiment_of"] == "claude-1"
+    tpl, why = strategy_accounts._template(db)
+    assert tpl and tpl["_id"] == "paper-baseline", why
+
+
+def test_backtest_warm_up_reads_are_disclosed_and_the_universe_is_bounded(db, world, monkeypatch):  # noqa: F811
+    from stocks_service import mcp_research
+    # move the sealed window so a backtest starting right after it only reads it through its warm-up
+    db.holdouts.update_one({"_id": "primary"}, {"$set": {"start": dt.datetime(2022, 1, 3, tzinfo=dt.timezone.utc),
+                                                          "end": dt.datetime(2022, 6, 30, tzinfo=dt.timezone.utc)}})
+    with _client(db) as c:
+        bt, err = _call(c, "backtest", **IDENT, strategy="macd@1", symbols=["NVDA"], start="2022-08-01", end="2022-09-30")
+        assert not err and bt["holdout_used"] is not None
+        monkeypatch.setattr(mcp_research, "MAX_BACKTEST_SYMBOLS", 2)
+        msg, err = _call(c, "backtest", **IDENT, strategy="macd@1", start="2021-01-04", end="2021-06-30")
+        assert err and "symbols per backtest" in msg                          # the default universe counts too

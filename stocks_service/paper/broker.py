@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import math
 
 from bson import ObjectId
 from pymongo.database import Database
@@ -175,6 +176,9 @@ def _admit(db: Database, acc: dict, *, symbol: str, side: str, qty: int, row: di
     doc = db.symbols.find_one_and_update({"_id": symbol}, {"$set": {"last_order_at": now}}, session=session)
     if doc is None:
         raise AccountError(f"{symbol} is not a known ticker; add it to the watch list first")
+    if doc.get("asset_class") not in ("equity", "etf") or doc.get("tradable") is False:
+        raise AccountError(f"{symbol} is a {doc.get('asset_class')} marked untradable: its daily NAV/price bars cannot "
+                           "simulate limit fills, so paper orders are not possible for it")
     if doc.get("enabled") is False:
         # Writing the symbol document serializes with a concurrent removal; its prices keep loading.
         db.symbols.update_one({"_id": symbol}, {"$set": {"keep_prices": True}}, session=session)
@@ -183,9 +187,18 @@ def _admit(db: Database, acc: dict, *, symbol: str, side: str, qty: int, row: di
         warnings.append("the account has not been processed through the decision session yet; the tick catches up "
                         "before this order can fill")
     held = ledger_state(db, account_id, now, session).qty(symbol)
+    opposite = "short" if side == "long" else "long"
+    if (held < -QTY_TOL if side == "long" else held > QTY_TOL) or db.orders.find_one(
+            {"account_id": account_id, "symbol": symbol, "side": opposite, "status": {"$in": list(OPEN_STATUSES)}},
+            session=session):
+        # The ledger nets holdings per ticker, so a long and a short in one ticker would net away the short's
+        # collateral; this is an accounting limit, not a policy.
+        raise AccountError(f"{symbol} already has an open {opposite} order or position in this account; a {side} "
+                           "cannot be held alongside it (holdings net per ticker). Close or cancel it first, or use "
+                           "another paper account")
     if abs(held) > QTY_TOL or db.orders.find_one({"account_id": account_id, "symbol": symbol,
                                                    "status": {"$in": list(OPEN_STATUSES)}}, session=session):
-        warnings.append(f"{symbol} already has an open order or position in this account; this order is added to it")
+        warnings.append(f"{symbol} already has an open {side} order or position in this account; this order adds to it")
     cost = _cost(db, acc)
     if side == "short" and cost.borrow_rate_annual is None:
         raise AccountError(f"cost profile {cost.key} has no borrow rate, so a short cannot be simulated in this account")
@@ -236,14 +249,17 @@ def place_order(db: Database, account_id: str, *, symbol: str, side: str, qty: i
         if o is None:
             raise NotFound("no outlook yet")
         row = next((r for r in o["rows"] if r["symbol"] == symbol and r["side"] == side), None)
+        if not strict:
+            # latest_outlook demotes rows of paused/retired sources; in warning mode the stored row (its own
+            # source and grade) is used and the pause is a warning instead.
+            run = db.outlook_runs.find_one({"_id": ObjectId(o["run_id"])}, {"rows": 1}, session=session) or {}
+            raw = next((r for r in run.get("rows", []) if r["symbol"] == symbol and r["side"] == side), None)
+            if raw is not None and raw.get("source") != (row or {}).get("source"):
+                warnings.append(f"{raw['source']} is paused or retired; its plan is used anyway")
+                row = raw
         if row is None or not row.get("plan"):
             raise AccountError(f"{symbol} {side} has no plan in the {o['asof']} outlook; use place_custom_paper_order "
                                "with your own levels")
-        if row["source"].startswith("signal:"):
-            v = db.strategy_versions.find_one({"_id": row["source"].removeprefix("signal:")}, {"status": 1},
-                                              session=session)
-            if v and v.get("status") in ("paused", "retired"):
-                warnings.append(f"{row['source']} is {v['status']}; its plan is used anyway")
         decided = dt.date.fromisoformat(o["asof"])
         p = row["plan"]
         limit, stop, target = round(p["entry_limit"], 2), round(p["stop"], 2), round(p["target"], 2)
@@ -300,6 +316,8 @@ def place_custom_order(db: Database, account_id: str, *, symbol: str, side: str,
             decided = last["session"].date()
             warnings.append(f"{symbol}'s latest bar is {decided}; the plan is dated to that close")
         limit, stp, tgt = round(float(entry_limit), 2), round(float(stop), 2), round(float(target), 2)
+        if not all(math.isfinite(x) and x > 0 for x in (limit, stp, tgt)):
+            raise AccountError(f"entry_limit, stop and target must be positive prices (got {limit}, {stp}, {tgt})")
         try:
             plan = TradePlan(side, decided, limit, stp, tgt)
         except ValueError as e:
@@ -403,8 +421,12 @@ def _process_session(db: Database, acc: dict, d: dt.date, cost: CostProfile, cac
         s = series(o["symbol"])
         decided = o["decided"].date()
         plan = TradePlan(o["side"], decided, o["limit"], o["stop"], o["target"])
-        bars = [b for b in s.bars_after(decided, POLICY.timeout_sessions + 3) if b.session <= d]
-        oc = simulate_trade(plan, bars, o["eligible_session"].date(), POLICY)
+        eligible = o["eligible_session"].date()
+        # A late order waits for a later session than the one after its decision: its execution window starts
+        # at eligibility (prices stay on the decision date's split basis; the full holding horizon applies).
+        wait = len(sessions.sessions_between(decided, eligible)) - 1
+        bars = [b for b in s.bars_after(decided, wait + POLICY.timeout_sessions + 3) if eligible <= b.session <= d]
+        oc = simulate_trade(plan, bars, eligible, POLICY)
         f = _factor(s, decided, d)
         long = o["side"] == "long"
         if o["status"] == "open":

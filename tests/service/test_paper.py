@@ -118,14 +118,14 @@ def test_placement_rules(db, world):
     first = broker.place_order(db, "p", symbol="NVDA", side="long", qty=1, idempotency_key="first-one", decided_by={},
                                now=EVENING)
     assert first["warnings"] == []
-    with pytest.raises(broker.AccountError, match="already has an open order"):
+    with pytest.raises(broker.AccountError, match="already has an open long order"):
         broker.place_order(db, "p", symbol="NVDA", side="long", qty=1, idempotency_key="second-one",
                            decided_by={}, now=EVENING, strict=True)
     assert db.orders.count_documents({"account_id": "p"}) == 1
     # agents and the owner: the same rules are warnings, and the order is placed
     second = broker.place_order(db, "p", symbol="NVDA", side="long", qty=1, idempotency_key="second-one",
                                 decided_by={}, now=EVENING)
-    assert any("already has an open order" in w for w in second["warnings"])
+    assert any("already has an open long order" in w for w in second["warnings"])
     late = broker.place_order(db, "p", symbol="SPY", side="long", qty=1, idempotency_key="too-late",
                               decided_by={}, now=dt.datetime(2025, 4, 1, 14, tzinfo=UTC))
     assert any("placement window had closed" in w for w in late["warnings"])

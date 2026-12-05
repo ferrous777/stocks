@@ -49,7 +49,7 @@ Example: `{"agent_id": "chatgpt", "model_id": "unknown", "prompt_version": "v1"}
 | `list_profiles` | The risk and cost profiles available to paper accounts. |
 | `list_strategies` | Every algorithm: key, description, parameters, minimum history, lifecycle status, and the latest validation result (gate checks, metrics, comparison with cash). |
 | `run_strategy` | One or every algorithm's decision (direction, strength, reasons) for a ticker at any past close, computed point-in-time like the live outlook. |
-| `backtest` | One algorithm through the production backtester, on chosen tickers (max 30) and dates (max 12 years), with sizing parameters (`max_positions`, `risk_per_trade`, `max_position_pct`, `min_strength`, `allow_short`) and level parameters (`entry_atr`, `stop_atr`, `target_atr`). Returns metrics, trades, exposure, turnover, sample trades and month-end equity, plus comparisons with bootstrap CIs against cash, SPY, QQQ(M) and an equal-weight universe. |
+| `backtest` | One algorithm through the production backtester, on chosen tickers (max 100, the default universe included) and dates (max 12 years), with sizing parameters (`max_positions`, `risk_per_trade`, `max_position_pct`, `min_strength`, `allow_short`) and level parameters (`entry_atr`, `stop_atr`, `target_atr`). Returns metrics, trades, exposure, turnover, sample trades and month-end equity, plus comparisons with bootstrap CIs against cash, SPY, QQQ(M) and an equal-weight universe. |
 | `simulate_trade` | Replays one entry/stop/target plan decided on a past date on real prices, after costs. |
 | `estimate_odds` | Time-to-target and target-first or stop-first odds for custom levels at the latest close (uncalibrated). |
 | `get_price_history` | Daily OHLCV bars, split-adjusted. |

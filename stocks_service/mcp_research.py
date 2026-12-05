@@ -22,7 +22,7 @@ from . import sessions
 from .mcp_ops import OpError, _last_bar, jsonable, normalize_symbol
 
 MAX_BACKTEST_YEARS = 12
-MAX_BACKTEST_SYMBOLS = 30
+MAX_BACKTEST_SYMBOLS = 100
 
 
 def _finite(x):
@@ -43,6 +43,11 @@ def _watched(db: Database, symbol: str) -> str:
     if _last_bar(db, sym) is None:
         raise OpError(f"{sym} has no price history loaded yet; retry shortly")
     return sym
+
+
+def _positive(*prices) -> None:
+    if not all(isinstance(p, (int, float)) and math.isfinite(p) and p > 0 for p in prices):
+        raise OpError(f"entry_limit, stop and target must be positive prices (got {', '.join(map(str, prices))})")
 
 
 def _date(x: str | None, name: str) -> dt.date | None:
@@ -156,17 +161,22 @@ def backtest(db: Database, strategy: str, *, symbols: list[str] | None, start: s
     days = sessions.sessions_between(s, e)
     if not days:
         raise OpError(f"no trading sessions between {s} and {e}")
+    from .strategies.runner import LOOKBACK_BARS
     reads_until = sessions.session_after_n(days[-1], DEFAULT_POLICY.timeout_sessions + 3) or e
-    holdout_used = _holdout_check(db, days[0], reads_until, "backtest", agent)
+    # decisions on the first day look back LOOKBACK_BARS sessions: those prices are read too
+    warm = sessions.sessions_between(days[0] - dt.timedelta(days=int(LOOKBACK_BARS * 1.6)), days[0])
+    first_read = warm[-(LOOKBACK_BARS + 1)] if len(warm) > LOOKBACK_BARS else warm[0]
+    holdout_used = _holdout_check(db, first_read, reads_until, "backtest", agent)
     uni, tradable = load_universe(db)
     if symbols:
         want = [normalize_symbol(x) for x in symbols]
-        if len(want) > MAX_BACKTEST_SYMBOLS:
-            raise OpError(f"at most {MAX_BACKTEST_SYMBOLS} symbols per backtest")
         missing = [x for x in want if x not in tradable]
         if missing:
             raise OpError(f"not tradable in the universe (not watched, no history, or not an equity/ETF): {missing}")
         tradable = want
+    if len(tradable) > MAX_BACKTEST_SYMBOLS:     # applies to the default (whole universe) too
+        raise OpError(f"at most {MAX_BACKTEST_SYMBOLS} symbols per backtest ({len(tradable)} selected); pass symbols "
+                      "to choose them, or split the universe across runs")
     cost = latest_cost_profile(db, "market")
     if cost is None:
         raise OpError("no 'market' cost profile exists; create one first (see list_cost_profiles)")
@@ -206,6 +216,7 @@ def simulate_trade(db: Database, symbol: str, side: str, entry_limit: float, sto
         raise OpError("side must be long or short")
     if not 1 <= timeout_sessions <= 252:
         raise OpError("timeout_sessions must be 1..252")
+    _positive(entry_limit, stop, target)
     try:
         plan = TradePlan(side, d, float(entry_limit), float(stop), float(target))
     except ValueError as err:
@@ -243,6 +254,7 @@ def estimate_odds(db: Database, symbol: str, side: str, entry_limit: float, stop
     from .sim import TradePlan
     sym = _watched(db, symbol)
     view = load_view(db, sym, _last_bar(db, sym)["session"].date())
+    _positive(entry_limit, stop, target)
     try:
         TradePlan(side, view.last_session, float(entry_limit), float(stop), float(target))
     except ValueError as err:
@@ -279,7 +291,11 @@ def indicators(db: Database, symbol: str, asof: str | None) -> dict:
     sym = _watched(db, symbol)
     last = _last_bar(db, sym)["session"].date()
     d = _date(asof, "asof") or last
-    view = load_view(db, sym, min(d, last), lookback=600)
+    if d > last:
+        raise OpError(f"{sym} has bars through {last}; asof {d} is in the future")
+    view = load_view(db, sym, d, lookback=600)
+    if not len(view):
+        raise OpError(f"{sym} has no bars on or before {d}")
     c, h, l = (np.asarray(x, float) for x in (view.c, view.h, view.l))
     out: dict = {"symbol": sym, "asof": view.last_session, "close": float(c[-1]), "basis": f"split-adjusted as of {d}"}
 
