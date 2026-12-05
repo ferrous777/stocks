@@ -396,6 +396,8 @@ def prediction(db: Database, symbol: str) -> dict:
         est = estimation.ensemble_estimate(view, lv.entry_limit, lv.target, lv.stop, side)
         sides[side] = {"levels": jsonable(lv), "time_estimate": jsonable(est)}
     out["atr_levels_and_odds"] = sides
+    from . import structure
+    out["market_structure"] = jsonable(structure.compact(structure.analyze(full)))   # the chart's daily overlays
     out["notes"] = [
         "Outlook grades: A = calibrated signal of a validated strategy, B = calibrated signal of an unvalidated "
         "strategy, C = this symbol's own history for the same plan (a base rate, not a forecast), insufficient = no estimate.",
@@ -403,6 +405,26 @@ def prediction(db: Database, symbol: str) -> dict:
         "Strategy decisions and ATR odds are research output; no strategy is validated yet, so nothing here is a recommendation.",
     ]
     return out
+
+
+def market_structure(db: Database, symbol: str, timeframe: str | None = None) -> dict:
+    """Full market-structure evidence for one watched ticker (every confirmed pivot with its confirmation
+    session, zones, trendlines, Fibonacci swings with alternatives, regression channels); research only."""
+    from . import structure
+    from .strategies.runner import load_view
+    if timeframe is not None and timeframe not in structure.PARAMS:
+        raise ValueError(f"timeframe must be one of {', '.join(structure.PARAMS)}")
+    sym = normalize_symbol(symbol)
+    doc = db.symbols.find_one({"_id": sym})
+    if doc is None or not doc.get("enabled", True):
+        raise OpError(f"{sym} is not on the watch list; add it with add_to_watchlist and ask again")
+    last = _last_bar(db, sym)
+    if last is None:
+        raise OpError(f"{sym} has no price history loaded yet; retry shortly")
+    res = structure.analyze(load_view(db, sym, last["session"].date(), lookback=0), detail=True)
+    if timeframe:
+        res["timeframes"] = {timeframe: res["timeframes"][timeframe]}
+    return jsonable(res)
 
 
 # --- learner ratings and the scoreboard ------------------------------------------------------------------

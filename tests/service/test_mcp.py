@@ -52,7 +52,7 @@ def test_mcp_requires_a_bearer_api_key(db):
         bare = c.post("/mcp", headers=H, follow_redirects=False,
                       content=json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/list", "params": {}}))
         assert bare.status_code == 200  # served directly, no redirect
-        assert tools == {"get_outlook", "get_prediction", "get_recommendation", "get_scoreboard", "get_watchlist", "add_to_watchlist", "remove_from_watchlist",
+        assert tools == {"get_outlook", "get_prediction", "get_market_structure", "get_recommendation", "get_scoreboard", "get_watchlist", "add_to_watchlist", "remove_from_watchlist",
                          "list_accounts", "get_account", "get_performance", "list_orders", "list_transactions",
                          "upload_holdings", "place_paper_order", "cancel_order", "get_links"}
 
@@ -422,7 +422,7 @@ def test_tools_declare_hints_so_clients_do_not_ask_before_reads(db):
     with _client(db) as c:
         tools = {t["name"]: t.get("annotations") or {} for t in _rpc(c, "tools/list").json()["result"]["tools"]}
     reads = {n for n, a in tools.items() if a.get("readOnlyHint")}
-    assert reads == {"get_outlook", "get_prediction", "get_recommendation", "get_scoreboard", "get_watchlist",
+    assert reads == {"get_outlook", "get_prediction", "get_market_structure", "get_recommendation", "get_scoreboard", "get_watchlist",
                      "list_accounts", "get_account", "get_performance", "list_orders", "list_transactions", "get_links"}
     destructive = {n for n, a in tools.items() if a.get("destructiveHint")}
     assert destructive == {"remove_from_watchlist", "cancel_order"}

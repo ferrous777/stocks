@@ -16,7 +16,7 @@
     <div class="muted small">{{ d.basis_note }}</div>
   </div>
   {% if d.chart %}
-  <div class="price-chart" data-chart-src="price-history">
+  <div class="price-chart" data-chart-src="price-history"{% if d.structure_chart %} data-structure-src="market-structure"{% endif %}>
     <div class="price-chart__controls" hidden></div>
     <div class="price-chart__plot">
       <svg viewBox="0 0 {{ d.chart.width }} {{ d.chart.height }}" width="100%" preserveAspectRatio="none" style="height:clamp(160px,30vw,320px)" role="img" aria-label="{{ d.symbol }} closing prices">
@@ -26,6 +26,12 @@
     <p class="price-chart__caption small muted">Last {{ d.chart.n }} sessions · low {{ '%.2f'|format(d.chart.lo) }} · high {{ '%.2f'|format(d.chart.hi) }}</p>
   </div>
   <script type="application/json" id="price-history">{{ d.history|tojson }}</script>
+  {% if d.structure_chart %}<script type="application/json" id="market-structure">{{ d.structure_chart|tojson }}</script>
+  <p class="small muted prose">Overlays (daily, {{ d.structure.version }}): <strong>Swings</strong> are confirmed pivots, each usable only
+  from its confirmation session; a dashed ring is a provisional one. <strong>Zones</strong> group swing prices (green below the
+  close, red above). <strong>Fibonacci</strong> marks the latest confirmed swing's levels. <strong>Regression</strong> shows the
+  63- and 252-session log-price fits with ±{{ d.structure.regression[0].band_sigmas if d.structure.regression else 2 }} residual σ
+  bands (fit dispersion, not forecasts). Candles show up to 400 sessions.</p>{% endif %}
   {% endif %}
 {% endcall %}
 
@@ -41,6 +47,35 @@
 {% endcall %}
 <p class="muted small prose">Split-adjusted closes. Each year's return runs from the previous year's last close (the first year on
 file starts from its first close), the same base the "Compare years" chart uses.</p>
+{% endif %}
+
+{% if d.structure %}{% set ms = d.structure %}
+<h2>Market structure</h2>
+{% call ui.alert("warning") %}<span class="small">Research evidence, not a signal: {{ ms.entry.conclusion }} — {{ ms.entry.reason }}.</span>{% endcall %}
+<ul class="prose small">{% for line in ms.summary %}<li>{{ line }}</li>{% endfor %}
+  <li>{{ ms.agreement.note|capitalize }}.</li></ul>
+{% call ui.table(["Timeframe", ("Trend", "key"), "Why", ("Bars", "num"), ("Zones", "num"), "Latest Fibonacci swing"], mobile="scroll") %}
+  {% for tf, t in ms.timeframes.items() %}
+  <tr><td>{{ tf }}</td>
+    {% if t.unavailable %}<td class="muted">—</td><td class="muted small">{{ t.unavailable }}</td><td class="num">{{ t.bars }}</td><td class="num">—</td><td>—</td>
+    {% else %}<td>{{ t.structure.trend }}</td><td class="small muted">{{ t.structure.reason }}</td><td class="num">{{ t.bars }}</td>
+      <td class="num">{{ t.zones|length }}</td>
+      <td class="small">{% if t.fibonacci.unavailable %}<span class="muted">{{ t.fibonacci.unavailable }}</span>{% else %}{{ t.fibonacci.direction }}:
+        {{ '%.2f'|format(t.fibonacci.anchors['from'].price) }} ({{ t.fibonacci.anchors['from'].session }}) →
+        {{ '%.2f'|format(t.fibonacci.anchors.to.price) }} ({{ t.fibonacci.anchors.to.session }}){% endif %}</td>{% endif %}</tr>
+  {% endfor %}
+{% endcall %}
+{% call ui.table(["Regression", ("Change over window", "num key"), ("R²", "num"), ("Fit at close", "num"), ("Band", "num")], mobile="scroll") %}
+  {% for r in ms.regression %}<tr><td>{{ r.window }} sessions</td>
+    {% if r.unavailable %}<td class="muted small" colspan="4">{{ r.unavailable }}</td>{% else %}
+    <td class="num {{ 'pos' if r.window_change > 0 else 'neg' }}">{{ '%+.1f%%'|format(r.window_change * 100) }}</td>
+    <td class="num">{{ '%.2f'|format(r.r_squared) if r.r_squared is not none else '—' }}</td>
+    <td class="num">{{ '%.2f'|format(r.fitted_at_end) }}</td>
+    <td class="num">{{ '%.2f'|format(r.lower_at_end) }}–{{ '%.2f'|format(r.upper_at_end) }}</td>{% endif %}</tr>{% endfor %}
+{% endcall %}
+<p class="muted small prose">Pivots need {{ ms.params.daily.pivot_k }} daily ({{ ms.params.weekly.pivot_k }} weekly,
+{{ ms.params.monthly.pivot_k }} monthly) bars on each side; weekly and monthly bars exclude the period still in progress.
+R² measures fit quality, not a probability. Forecasts: {{ ms.forecasts.reason }}.</p>
 {% endif %}
 
 <h2>Strategy decisions at the {{ d.asof }} close</h2>

@@ -46,6 +46,9 @@ Example: {"agent_id": "chatgpt", "model_id": "unknown", "prompt_version": "v1"}
   get_performance   a paper account's return, drawdown and comparison with the baseline
   list_orders       a paper account's orders
   list_transactions any account's fills and cash entries (page with next_cursor)
+  get_market_structure  swing highs/lows (with when each was confirmed), trend structure per timeframe,
+                    support/resistance zones, trendlines, Fibonacci levels and regression channels.
+                    Research evidence, not signals: no forecast or entry is published from it yet.
   get_links         website links, e.g. a chart with several calendar years overlaid
 Most results include "links" to the website page showing the same data. Give the user these links
 when seeing the chart or table would help.
@@ -321,6 +324,24 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
             return res, {"symbol": sym, "outlook_asof": (res.get("outlook") or {}).get("asof")}
 
         return audited("get_prediction", idn, {"symbol": symbol}, run)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def get_market_structure(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str,
+                             ctx: Context, timeframe: str | None = None) -> dict:
+        """Market structure of one watched ticker at its last completed session: every confirmed swing high/low
+        with the session it was confirmed (never before), higher-high/lower-low labels and the trend per
+        timeframe (daily, weekly, monthly; timeframe= narrows it) with disagreements, support/resistance zones
+        with touches and distance, trendlines, Fibonacci retracements/extensions with their anchor rule and
+        alternatives, and 63/252-session log-price regression channels. Research evidence, not trade signals:
+        forecasts and entries from it are unpublished until validated. get_prediction has a compact version."""
+        idn = ident(agent_id, model_id, prompt_version)
+
+        def run():
+            res = mcp_ops.market_structure(get_db(), symbol, timeframe)
+            res["links"] = {"chart": url(ctx, L.symbol(res["symbol"]))}
+            return res, {"symbol": res["symbol"], "asof": res["asof"], "timeframe": timeframe}
+
+        return audited("get_market_structure", idn, {"symbol": symbol, "timeframe": timeframe}, run)
 
     @mcp.tool(annotations=READ_ONLY)
     def get_recommendation(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str,

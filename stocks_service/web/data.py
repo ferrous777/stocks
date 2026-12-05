@@ -82,9 +82,14 @@ def _chart_points(view, width: int = 760, height: int = 220, pad: int = 8) -> di
             "first": sessions[0], "last": sessions[-1], "n": len(closes)}
 
 
-def price_history(view) -> dict:
-    """Every daily close on the view's split-adjusted basis, for the interactive chart."""
-    return {"dates": [d.isoformat() for d in view.sessions], "closes": [float(f"{c:.6g}") for c in view.c]}
+def price_history(view, ohlc: bool = False) -> dict:
+    """Every daily close on the view's split-adjusted basis, for the interactive chart (with ``ohlc``, also the
+    opens, highs and lows for candlesticks; a missing value stays null, never invented)."""
+    r = lambda x: None if x != x else float(f"{x:.6g}")     # noqa: E731  (NaN -> null)
+    out = {"dates": [d.isoformat() for d in view.sessions], "closes": [r(c) for c in view.c]}
+    if ohlc:
+        out.update({"opens": [r(x) for x in view.o], "highs": [r(x) for x in view.h], "lows": [r(x) for x in view.l]})
+    return out
 
 
 def yearly_summary(view) -> list[dict]:
@@ -123,7 +128,7 @@ def symbol_detail(db: Database, symbol: str) -> dict | None:
         "asof": asof,
         "last_close": float(view.c[-1]),
         "chart": _chart_points(view),
-        "history": price_history(full),
+        "history": price_history(full, ohlc=True),
         "years": yearly_summary(full),
         "basis_note": "Split-adjusted as of " + asof.isoformat(),
         "decisions": [decide(view, spec) for spec in all_specs()],
@@ -139,6 +144,13 @@ def symbol_detail(db: Database, symbol: str) -> dict | None:
         est = estimation.ensemble_estimate(view, lv.entry_limit, lv.target, lv.stop, side)
         sides[side] = {"levels": lv, "estimate": est}
     out["sides"] = sides
+    from .. import structure
+    from ..mcp_ops import jsonable
+    ms = structure.analyze(full, detail=True)          # the same call get_market_structure makes
+    out["structure"] = ms
+    daily = ms["timeframes"]["daily"]
+    out["structure_chart"] = jsonable({"version": ms["version"], "asof": ms["asof"], "daily": daily,
+                                       "regression": ms["regression"]})
     return out
 
 
