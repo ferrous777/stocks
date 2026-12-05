@@ -72,7 +72,7 @@ def place_ranked(db: Database, account_id: str, now: dt.datetime, *, pick, decid
         try:
             res = place_order(db, account_id, symbol=r["symbol"], side=r["side"], qty=qty,
                               idempotency_key=f"{key_prefix}:{o['asof']}:{r['symbol']}:{r['side']}",
-                              decided_by=decided_by, now=now)
+                              decided_by=decided_by, now=now, strict=True)   # reproducible policy: no overrides
         except AccountError as e:
             skipped.append({"symbol": r["symbol"], "side": r["side"], "reason": str(e)})
             continue

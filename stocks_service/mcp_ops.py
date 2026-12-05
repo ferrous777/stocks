@@ -176,43 +176,66 @@ def _holders(db: Database, sym: str, now: dt.datetime) -> tuple[list[dict], list
     return paper, real
 
 
+def needs_prices(db: Database, sym: str, session=None) -> list[str]:
+    """Why the service must keep loading ``sym``'s prices even off the watch list (empty: it need not)."""
+    why = []
+    if sym in REQUIRED_SYMBOLS:
+        why.append(f"the service needs it ({', '.join(REQUIRED_SYMBOLS)} are the session clock, cash rate and "
+                   "research benchmarks)")
+    held = sorted(db.orders.distinct("account_id", {"symbol": sym, "status": {"$in": ["open", "filled"]}},
+                                     session=session))
+    if held:
+        why.append(f"paper accounts {', '.join(held)} have open orders or positions in it")
+    return why
+
+
+def release_kept_prices(db: Database) -> list[str]:
+    """Stop loading prices for removed tickers that nothing needs any more (run by the tick)."""
+    out = []
+    for d in db.symbols.find({"enabled": False, "keep_prices": True}, {"_id": 1}):
+        sym = d["_id"]
+
+        def txn(session, sym=sym):
+            # Check and release together; order placement writes the symbol document in its own transaction,
+            # so a concurrent new order conflicts with this one and the retry sees it.
+            if needs_prices(db, sym, session):
+                return False
+            db.symbols.update_one({"_id": sym, "enabled": False}, {"$set": {"keep_prices": False}}, session=session)
+            return True
+
+        with db.client.start_session() as s:
+            if s.with_transaction(txn):
+                out.append(sym)
+    return out
+
+
 def preview_remove(db: Database, symbol: str, now: dt.datetime) -> dict:
     sym = normalize_symbol(symbol)
     doc = db.symbols.find_one({"_id": sym})
-    if doc is None or not doc.get("enabled", True):
-        raise OpError(f"{sym} is not on the watch list")
-    if sym in REQUIRED_SYMBOLS:
-        raise OpError(f"{sym} cannot be removed: the service needs it ({', '.join(REQUIRED_SYMBOLS)} are the session "
-                      "clock, cash rate and research benchmarks)")
+    if doc is None:
+        raise OpError(f"{sym} is not a known ticker")
+    warnings = [] if doc.get("enabled", True) else [f"{sym} was already off the watch list"]
+    warnings += [f"its prices keep loading because {w}" for w in needs_prices(db, sym)]
     paper, real = _holders(db, sym, now)
-    if paper:
-        raise OpError(f"{sym} cannot be removed while paper accounts have open orders or positions in it "
-                      f"({', '.join(sorted({p['account_id'] for p in paper}))}): their exits need its daily prices")
-    warnings = [f"{r['account_id']} holds {r['qty']:g} {sym}; its value will be marked at the last stored close "
-                f"and no new prices or protective alerts will arrive" for r in real]
+    warnings += [f"{r['account_id']} holds {r['qty']:g} {sym}; its value will be marked at the last stored close "
+                 f"and no new prices or protective alerts will arrive" for r in real if not needs_prices(db, sym)]
     return {"symbol": sym, "action": "remove", "will": [
         f"Stop tracking {sym}: no new prices, no outlook rows, no paper orders",
         "Keep its stored price history (re-adding it later resumes from there)"], "warnings": warnings}
 
 
 def apply_remove(db: Database, symbol: str, now: dt.datetime) -> dict:
-    """Disable the symbol and check for paper orders in the same transaction. Paper order placement
-    writes the symbol document inside its own transaction (``broker.place_order``), so the two
-    conflict and serialize: an order either lands first (and blocks the removal) or sees the symbol
-    disabled (and is refused)."""
+    """Take the symbol off the watch list (never refused). If anything still needs its prices (the service,
+    or paper orders/positions), they keep loading (``keep_prices``) until the tick finds nothing needs them.
+    Paper order placement writes the symbol document in its own transaction, so a concurrent order and this
+    removal serialize, and whichever lands second sees the other."""
     p = preview_remove(db, symbol, now)
     sym = p["symbol"]
 
     def txn(session):
-        res = db.symbols.update_one({"_id": sym, "enabled": {"$ne": False}},
-                                    {"$set": {"enabled": False, "removed_at": now}}, session=session)
-        if res.matched_count == 0:
-            raise OpError(f"{sym} is not on the watch list")
-        held = db.orders.find_one({"symbol": sym, "status": {"$in": ["open", "filled"]}}, {"account_id": 1},
-                                  session=session)
-        if held:
-            raise OpError(f"{sym} cannot be removed: paper account {held['account_id']} now has an open order or "
-                          "position in it")
+        keep = bool(needs_prices(db, sym, session))
+        db.symbols.update_one({"_id": sym}, {"$set": {"enabled": False, "removed_at": now, "keep_prices": keep}},
+                              session=session)
 
     with db.client.start_session() as s:
         s.with_transaction(txn)
@@ -405,6 +428,48 @@ def prediction(db: Database, symbol: str) -> dict:
         "Strategy decisions and ATR odds are research output; no strategy is validated yet, so nothing here is a recommendation.",
     ]
     return out
+
+
+ACCOUNT_ID = r"^[a-z0-9][a-z0-9_-]{1,40}$"
+
+
+def create_paper_account(db: Database, *, account_id: str, name: str, starting_cash: float, risk_profile: str,
+                         with_baseline: bool, created_by: dict, now) -> dict:
+    """A paper account for an AI agent (policy "agent"), optionally with its own paired baseline account
+    ("<id>-baseline", same cash and profiles, traded automatically by baseline_v1) so the agent's results
+    can be compared like for like (get_performance)."""
+    import re
+    from .accounts.service import AccountError, NotFound
+    from .paper import broker
+    if not re.fullmatch(ACCOUNT_ID, account_id) or (with_baseline and len(account_id) > 32):
+        raise OpError("account_id must be 2-41 lowercase letters, digits, '-' or '_' (at most 32 with a baseline)")
+    if not 1_000 <= starting_cash <= 100_000_000:
+        raise OpError("starting_cash must be between 1,000 and 100,000,000")
+    cost = db.cost_profiles.find_one({"profile_id": "market"}, sort=[("version", -1)])
+    if cost is None:
+        raise OpError("no 'market' cost profile exists yet")
+    base_id = f"{account_id}-baseline"
+    if db.accounts.find_one({"_id": {"$in": [account_id, base_id]}}):
+        raise OpError(f"{account_id} (or {base_id}) already exists; choose another account_id")
+    made_base = False
+    try:
+        if with_baseline:
+            broker.create_paper_account(db, account_id=base_id, name=f"{name} (baseline)", starting_cash=starting_cash,
+                                        risk_profile=risk_profile, cost_profile=cost["_id"], policy="baseline_v1@1", now=now)
+            made_base = True
+            # an experiment's yardstick, not the service's canonical baseline (strategy accounts copy that one)
+            db.accounts.update_one({"_id": base_id}, {"$set": {"experiment_of": account_id}})
+        acc = broker.create_paper_account(db, account_id=account_id, name=name, starting_cash=starting_cash,
+                                          risk_profile=risk_profile, cost_profile=cost["_id"], policy="agent", now=now,
+                                          paired_baseline=base_id if with_baseline else None)
+    except (AccountError, NotFound) as e:
+        if made_base:          # only undo what this call created (a concurrent creator may own the other one)
+            db.accounts.delete_one({"_id": base_id, "kind": "paper", "experiment_of": account_id})
+            db.ledger_events.delete_many({"account_id": base_id})
+        raise OpError(str(e)) from None
+    db.accounts.update_one({"_id": account_id}, {"$set": {"created_by": created_by}})
+    return jsonable({"account": {**acc, "created_by": created_by}, "baseline": base_id if with_baseline else None,
+                     "first_session": "the next trading session (orders placed now fill from then)"})
 
 
 def _struct_labels() -> dict:

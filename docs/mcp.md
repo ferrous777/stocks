@@ -33,7 +33,7 @@ Example: `{"agent_id": "chatgpt", "model_id": "unknown", "prompt_version": "v1"}
 | `get_outlook` | Latest six-month outlook rows: plan, grade, expected return and percentiles, `placeable_until`, and the cost profile (`cost_profile` key and `cost` values) it was built with. At most 200 rows, no paging. |
 | `get_watchlist` | Watched symbols (and removed ones) with their last close. |
 | `add_to_watchlist` | Applied immediately, with no confirmation. Checks the ticker at Yahoo, adds it and loads its daily history. |
-| `remove_from_watchlist` | **Confirmed.** Stops tracking a ticker and keeps its history. Refused while paper orders or positions need its prices. |
+| `remove_from_watchlist` | Applied immediately, with no confirmation. Takes the ticker off the watch list and keeps its history. If paper orders or positions, or the service itself (SPY, ^IRX, benchmarks), still need its prices, they keep loading (`keep_prices`) until nothing does, and the result carries a warning. |
 | `list_accounts` | Real accounts (cash, equity, latest snapshot, open breaks) and every paper account (return, equity, activity), best return first. |
 | `get_account` | Paper: equity, cash, free buying power, reservations, positions, and the account's own `cost` and `risk_limits` values (null if the profile is missing). Real: holdings at the latest close, cash, snapshot, breaks. |
 | `get_performance` | Paper: return, max drawdown, closed-order stats, equity points, and the paired comparison with its baseline (with the influence gate). |
@@ -44,13 +44,35 @@ Example: `{"agent_id": "chatgpt", "model_id": "unknown", "prompt_version": "v1"}
 | `cancel_order` | Cancel an open order before its session opens. |
 | `get_recommendation` | Why one ticker/side has its rating: blended predicted reward per horizon, conviction, the features that moved it most (with their effect), the learner's proof status, and how this ticker's recent recommendations actually scored. |
 | `get_scoreboard` | Every recommendation source's accumulated reward at 21, 63 or 126 sessions (total, recent, hit rate, abstentions, verdict), paper orders held to exit as a separate population, the learner's status, and each strategy's accumulated weight. |
+| `create_paper_account` | Creates the agent's own paper account (`policy: agent`). By default it also creates `<id>-baseline` with the same cash, risk profile and cost profile, traded automatically by `baseline_v1`, so `get_performance` compares like for like. Trading starts with the next session. |
+| `place_custom_paper_order` | The agent's own plan: a DAY limit at its own entry limit, stop and target, for the next session. Every other paper rule still applies: watched symbols only, one open order or position per symbol, the account's risk limits and buying power, the shared simulator with costs, borrow and dividends, and the 126-session time exit. It must be placed before the next session opens, and it is scored like any paper order. |
+| `list_profiles` | The risk and cost profiles available to paper accounts. |
+| `list_strategies` | Every algorithm: key, description, parameters, minimum history, lifecycle status, and the latest validation result (gate checks, metrics, comparison with cash). |
+| `run_strategy` | One or every algorithm's decision (direction, strength, reasons) for a ticker at any past close, computed point-in-time like the live outlook. |
+| `backtest` | One algorithm through the production backtester, on chosen tickers (max 100, the default universe included) and dates (max 12 years), with sizing parameters (`max_positions`, `risk_per_trade`, `max_position_pct`, `min_strength`, `allow_short`) and level parameters (`entry_atr`, `stop_atr`, `target_atr`). Returns metrics, trades, exposure, turnover, sample trades and month-end equity, plus comparisons with bootstrap CIs against cash, SPY, QQQ(M) and an equal-weight universe. |
+| `simulate_trade` | Replays one entry/stop/target plan decided on a past date on real prices, after costs. |
+| `estimate_odds` | Time-to-target and target-first or stop-first odds for custom levels at the latest close (uncalibrated). |
+| `get_price_history` | Daily OHLCV bars, split-adjusted. |
+| `get_indicators` | SMA, EMA, RSI, ATR, ADX, MACD, Bollinger, the 52-week range, returns and the market context, at any past close. |
+| `get_correlations` | The most correlated tickers, with lead/lag. |
+| `get_score_history` | One ticker's logged recommendations, with each recommender's action, the learner's inputs, marks and rewards. |
+| `get_research_report` | The validation report and the sealed-holdout status. |
+| `get_performance_report` | The latest daily or weekly performance report. |
 | `get_links` | The page catalog, plus links for a symbol (with an optional chart view: `chart_range`, `from_year` or `compare_years`), an account, or an outlook side. |
 
-**Confirmed** tools (`remove_from_watchlist`) change data in two steps:
-1. Called without `confirm_token`, they only preview the change and return a single-use token. The token is bound to those exact arguments and is valid for 15 minutes.
-2. The agent shows the preview to the user. After the user agrees, it repeats the call with the token.
+**No tool asks for permission or blocks a request on policy grounds.** Where a rule would object, the action goes ahead and the result carries `warnings`:
+- a paper order above the risk limits, on a ticker with an open order or position, or past its placement window (it moves to the next session that hasn't opened);
+- a removed ticker;
+- a run that uses the holdout.
+
+An order larger than the account's free cash is cut to what the cash pays for, with a warning. Only impossible requests return errors: an unknown ticker, levels in the wrong order, no cash at all, or a real account. The automatic baseline and strategy accounts still apply every rule strictly (`strict=True`), so they remain a fixed yardstick.
 
 ## Setup
+
+An agent can set itself up over the MCP with `create_paper_account`, which creates its account and a paired baseline. The REST steps below do the same by hand.
+
+**Backtests and simulations may use the sealed holdout window.** Such a run carries a `holdout_used` warning and is recorded in `holdout_accesses`. `get_research_report` → `holdout.agent_accesses` discloses it, because the strategies' final validation assumes nobody tuned against that window.
+
 
 1. Create a risk profile (`POST /api/v1/risk-profiles`) and two paper accounts with the same starting cash and profiles:
    - one for the agent (`policy: "agent"`);

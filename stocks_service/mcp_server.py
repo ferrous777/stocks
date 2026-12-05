@@ -16,6 +16,8 @@ from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
+from . import mcp_research
+
 # MCP tool hints (clients decide from these whether to ask the user before a call). Reads change nothing; the
 # only destructive tools are removing a ticker from the watch list and cancelling a paper order. Every tool
 # works on this service's own data, except add_to_watchlist, which also looks the ticker up at the price
@@ -46,6 +48,24 @@ Example: {"agent_id": "chatgpt", "model_id": "unknown", "prompt_version": "v1"}
   get_performance   a paper account's return, drawdown and comparison with the baseline
   list_orders       a paper account's orders
   list_transactions any account's fills and cash entries (page with next_cursor)
+  list_profiles     the risk and cost profiles an account can use
+
+2b. RESEARCH (safe, changes nothing; run as many experiments as you like)
+  list_strategies   every algorithm: parameters, status and its validation result
+  run_strategy      any algorithm's decision (with reasons) for a ticker at any past close
+  backtest          run an algorithm through the production backtester on chosen tickers, dates and
+                    sizing/level parameters; returns metrics and comparisons with cash, SPY, QQQ
+  simulate_trade    replay one entry/stop/target plan on real prices, after costs
+  estimate_odds     time-to-target and target/stop-first odds for your own levels
+  get_price_history daily OHLCV bars
+  get_indicators    SMA/EMA, RSI, MACD, Bollinger, ATR, ADX, 52-week range, returns
+  get_correlations  the tickers most correlated with one ticker (with lead/lag)
+  get_score_history how a ticker's past recommendations actually scored
+  get_research_report the strategy validation report and the sealed-holdout status
+  get_performance_report the latest daily/weekly performance report
+Backtests and simulations may use any dates, including the sealed holdout window kept for the
+strategies' final validation; such a run carries a warning ("holdout_used"), is logged, and the
+validation report discloses it.
   get_market_structure  swing highs/lows (with when each was confirmed), trend structure per timeframe,
                     support/resistance zones, trendlines, Fibonacci levels and regression channels.
                     Research evidence, not signals: no forecast or entry is published from it yet.
@@ -69,14 +89,17 @@ when seeing the chart or table would help.
 4. WATCH LIST
   add_to_watchlist   applied immediately, no confirmation: checks the ticker at the price source,
                      adds it and loads its daily history. Just do it when the user asks.
-  remove_from_watchlist needs the user's yes:
-  a. Call the tool WITHOUT confirm_token. Nothing changes; you get a preview and a confirm_token.
-  b. Show the preview to the user and ask whether to go ahead.
-  c. Only if the user clearly says yes, call the same tool again with the SAME arguments plus
-     confirm_token. Never confirm on the user's behalf. Tokens are single-use and expire after
-     15 minutes; if one is refused, start again at step a.
+  remove_from_watchlist applied immediately, no confirmation: takes the ticker off the watch list (its
+                     history is kept). If paper accounts or the service still need its prices, they
+                     keep loading and the result carries a warning.
+Nothing here asks for permission or blocks a request on policy grounds: where a rule would object,
+the action goes ahead and the result carries "warnings". Read them and tell the user.
 
 5. PAPER ORDERS (simulated money only; real accounts are never traded)
+  create_paper_account  your own paper account (and, by default, a paired baseline account with the same
+                     cash and limits, so get_performance can compare you with it). Use it freely.
+  place_custom_paper_order  your own plan: entry limit, stop and target you choose, DAY order for the
+                     next session, same risk limits, costs and simulated fills as every other order.
   place_paper_order  needs a unique idempotency_key (8+ characters; reusing it returns the same
                      order) and a short rationale. It buys or shorts at the outlook row's entry
                      limit, with that row's stop and target, for the next trading session only.
@@ -414,14 +437,18 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False))
     def remove_from_watchlist(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str,
                               confirm_token: str | None = None) -> dict:
-        """Remove a ticker from the watch list (needs the user's confirmation). Without confirm_token: previews
-        the change and its effects (refused while paper accounts have open orders or positions in it). With the
-        token: stops tracking it; its price history is kept and re-adding resumes from there."""
+        """Remove a ticker from the watch list, applied immediately (no confirmation): it leaves the watch list
+        and the outlook; its price history is kept and re-adding resumes from there. If paper accounts still
+        hold it or the service needs it (SPY, ^IRX, benchmarks), its prices keep loading and the result says
+        so in "warnings". confirm_token is accepted for older clients and ignored."""
         idn = ident(agent_id, model_id, prompt_version)
         sym = symbol.strip().upper()
-        return confirmed("remove_from_watchlist", idn, {"symbol": sym}, confirm_token,
-                         lambda now: mcp_ops.preview_remove(get_db(), sym, now),
-                         lambda now: mcp_ops.apply_remove(get_db(), sym, now))
+
+        def run():
+            res = mcp_ops.apply_remove(get_db(), sym, _now())
+            return {"status": "done", **res}, {"applied": True, "symbol": sym, "warnings": res.get("warnings")}
+
+        return audited("remove_from_watchlist", idn, {"symbol": sym}, run)
 
     # --- accounts --------------------------------------------------------------------------------
 
@@ -581,6 +608,200 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
         return audited("upload_holdings", idn, args, run)
 
     # --- paper orders ----------------------------------------------------------------------------
+
+
+    # --- your own paper account and research tools (mcp_research) ------------------------------------------
+
+    WRITE = ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=False, openWorldHint=False)
+
+    def _research(name: str, idn: dict, args: dict, fn, summary=lambda r: {}):
+        def run():
+            res = fn()
+            return res, summary(res)
+        return audited(name, idn, args, run)
+
+    @mcp.tool(annotations=WRITE)
+    def create_paper_account(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, account_id: str,
+                             name: str, ctx: Context, starting_cash: float = 100_000.0, risk_profile: str = "default@1",
+                             with_baseline: bool = True) -> dict:
+        """Create your own paper (simulated) trading account. account_id: lowercase letters, digits, - or _.
+        with_baseline (default true) also creates "<account_id>-baseline" with the same cash and limits, traded
+        automatically by the reproducible baseline policy, so get_performance compares you with it fairly.
+        risk_profile: see list_profiles. Trading starts with the next session."""
+        idn = ident(agent_id, model_id, prompt_version)
+        args = {"account_id": account_id, "name": name, "starting_cash": starting_cash, "risk_profile": risk_profile,
+                "with_baseline": with_baseline}
+
+        def run():
+            res = mcp_ops.create_paper_account(get_db(), account_id=account_id, name=name, starting_cash=starting_cash,
+                                               risk_profile=risk_profile, with_baseline=with_baseline,
+                                               created_by=idn, now=_now())
+            res["links"] = {"account": url(ctx, L.account(account_id, "paper"))}
+            return res, {"account_id": account_id, "baseline": res["baseline"]}
+
+        return audited("create_paper_account", idn, args, run)
+
+    @mcp.tool(annotations=WRITE)
+    def place_custom_paper_order(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, account_id: str,
+                                 symbol: str, side: str, qty: int, entry_limit: float, stop: float, target: float,
+                                 idempotency_key: str, rationale: str) -> dict:
+        """Place your own plan in a paper account: a DAY limit order for the next session at entry_limit, with
+        your stop and target (long: stop < entry < target; short: target < entry < stop). The same rules as
+        every paper order apply: watched symbols only, one open order/position per symbol, the account's risk
+        limits and buying power, simulated fills with costs, dividends and borrow, and a 126-session time exit.
+        Must be placed before the next session opens. Paper only: real accounts are never traded."""
+        from .accounts.service import AccountError, NotFound
+        from .paper.broker import place_custom_order
+        idn = ident(agent_id, model_id, prompt_version)
+        args = {"account_id": account_id, "symbol": symbol, "side": side, "qty": qty, "entry_limit": entry_limit,
+                "stop": stop, "target": target, "idempotency_key": idempotency_key, "rationale": rationale}
+
+        def run():
+            if len(rationale.strip()) < 3 or len(idempotency_key) < 8:
+                raise ValueError("a rationale and an idempotency_key of at least 8 characters are required")
+            if side not in ("long", "short"):
+                raise ValueError("side must be long or short")
+            db = get_db()
+            paper(db, account_id)
+            sym = symbol.strip().upper()
+            added = []
+            if db.symbols.find_one({"_id": sym}) is None:      # an unknown ticker is added, not refused
+                mcp_ops.apply_add(db, get_fetcher(), get_settings(), sym, _now())
+                added.append(f"{sym} was not tracked; it was added to the watch list and its history loaded")
+            try:
+                res = place_custom_order(db, account_id, symbol=sym, side=side, qty=qty,
+                                         entry_limit=entry_limit, stop=stop, target=target,
+                                         idempotency_key=idempotency_key, decided_by={**idn, "rationale": rationale},
+                                         now=_now())
+            except (AccountError, NotFound) as e:
+                return {"rejected": str(e)}, {"rejected": str(e)}
+            o = res["order"]
+            o["warnings"] = added + list(res.get("warnings") or [])
+            return (_clean({**o, "replayed": res["replayed"]}),
+                    {"order_id": str(o["_id"]), "replayed": res["replayed"], "warnings": o["warnings"]})
+
+        return audited("place_custom_paper_order", idn, args, run)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def list_profiles(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion) -> dict:
+        """The risk profiles (position sizing and exposure limits) and cost profiles (commissions, spread,
+        slippage, borrow) available to paper accounts."""
+        idn = ident(agent_id, model_id, prompt_version)
+        return _research("list_profiles", idn, {}, lambda: mcp_research.profiles(get_db()))
+
+    @mcp.tool(annotations=READ_ONLY)
+    def list_strategies(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion) -> dict:
+        """Every algorithm the service runs (key, description, parameters, minimum history), its lifecycle
+        status, and its latest validation result (gate checks, metrics, comparison with cash)."""
+        idn = ident(agent_id, model_id, prompt_version)
+        return _research("list_strategies", idn, {}, lambda: _clean(mcp_research.list_strategies(get_db())))
+
+    @mcp.tool(annotations=READ_ONLY)
+    def run_strategy(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str,
+                     strategy: str | None = None, asof: str | None = None) -> dict:
+        """One algorithm's (or, without strategy, every algorithm's) decision for a watched ticker at the close
+        of asof (YYYY-MM-DD; default the latest session): direction, strength and reasons, computed
+        point-in-time exactly as the live outlook does. Strategy keys: list_strategies."""
+        idn = ident(agent_id, model_id, prompt_version)
+        return _research("run_strategy", idn, {"symbol": symbol, "strategy": strategy, "asof": asof},
+                         lambda: _clean(mcp_research.run_strategy(get_db(), symbol, strategy, asof)))
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def backtest(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, strategy: str, start: str,
+                       end: str, symbols: list[str] | None = None, initial: float = 100_000.0, max_positions: int = 10,
+                       risk_per_trade: float = 0.01, max_position_pct: float = 0.10, min_strength: float = 0.0,
+                       allow_short: bool = True, entry_atr: float = 0.0, stop_atr: float = 2.0,
+                       target_atr: float = 4.0) -> dict:
+        """Backtest one algorithm with the production backtester: next-session limit entries at
+        close - entry_atr x ATR(14), stop stop_atr x ATR and target target_atr x ATR away, a 126-session time
+        exit, the market cost profile, borrow, dividends and T-bill interest on cash. symbols defaults to the
+        whole tradable universe (max 100); at most 12 years per run. Returns CAGR, Sharpe, Sortino, drawdown,
+        trades, win rate, exposure, turnover and comparisons (with bootstrap CIs) against cash, SPY, QQQ(M) and
+        an equal-weight universe, plus sample trades and month-end equity. Runs that use the sealed holdout are
+        allowed and carry a warning ("holdout_used")."""
+        idn = ident(agent_id, model_id, prompt_version)
+        kw = dict(symbols=symbols, start=start, end=end, initial=initial, max_positions=max_positions,
+                  risk_per_trade=risk_per_trade, max_position_pct=max_position_pct, min_strength=min_strength,
+                  allow_short=allow_short, entry_atr=entry_atr, stop_atr=stop_atr, target_atr=target_atr)
+        import anyio
+        return await anyio.to_thread.run_sync(lambda: _research(
+            "backtest", idn, {"strategy": strategy, **kw}, lambda: mcp_research.backtest(get_db(), strategy, **kw, agent=idn),
+            lambda r: {"final_equity": r.get("final_equity"), "trades": (r.get("evaluation") or {}).get("trades")}))
+
+    @mcp.tool(annotations=READ_ONLY)
+    def simulate_trade(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str, side: str,
+                       entry_limit: float, stop: float, target: float, decided: str, timeout_sessions: int = 126) -> dict:
+        """Replay one trade plan on real prices: a DAY limit entry on the session after decided (YYYY-MM-DD),
+        then stop, target or time exit (timeout_sessions), with costs, dividends and borrow; prices are on the
+        decided date's split basis. Returns fill/exit sessions and prices, the result and net return."""
+        idn = ident(agent_id, model_id, prompt_version)
+        args = {"symbol": symbol, "side": side, "entry_limit": entry_limit, "stop": stop, "target": target,
+                "decided": decided, "timeout_sessions": timeout_sessions}
+        return _research("simulate_trade", idn, args, lambda: mcp_research.simulate_trade(
+            get_db(), symbol, side, entry_limit, stop, target, decided, timeout_sessions, agent=idn))
+
+    @mcp.tool(annotations=READ_ONLY)
+    def estimate_odds(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str, side: str,
+                      entry_limit: float, stop: float, target: float) -> dict:
+        """Time-to-target and the odds of hitting the target before the stop (within 126 sessions) for levels
+        you choose, from resampling the ticker's own past returns at the latest close (uncalibrated)."""
+        idn = ident(agent_id, model_id, prompt_version)
+        args = {"symbol": symbol, "side": side, "entry_limit": entry_limit, "stop": stop, "target": target}
+        return _research("estimate_odds", idn, args,
+                         lambda: mcp_research.estimate_odds(get_db(), symbol, side, entry_limit, stop, target))
+
+    @mcp.tool(annotations=READ_ONLY)
+    def get_price_history(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str,
+                          start: str | None = None, end: str | None = None, limit: int = 300) -> dict:
+        """Daily OHLCV bars for a watched ticker, split-adjusted on the latest basis. Without start: the last
+        `limit` bars up to end (default latest); with start: up to `limit` bars from start. Max 5000."""
+        idn = ident(agent_id, model_id, prompt_version)
+        return _research("get_price_history", idn, {"symbol": symbol, "start": start, "end": end, "limit": limit},
+                         lambda: mcp_research.price_history(get_db(), symbol, start, end, limit),
+                         lambda r: {"count": r["count"]})
+
+    @mcp.tool(annotations=READ_ONLY)
+    def get_indicators(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str,
+                       asof: str | None = None) -> dict:
+        """Indicator values at the close of asof (default latest): SMA 20/50/100/200, EMA 12/26/50, RSI(14),
+        ATR(14), ADX(14), MACD(12,26,9), Bollinger(20,2), 52-week high/low and rank, returns over
+        5/21/63/126/252 sessions, and the learner's market context (volatility, regime)."""
+        idn = ident(agent_id, model_id, prompt_version)
+        return _research("get_indicators", idn, {"symbol": symbol, "asof": asof},
+                         lambda: _clean(mcp_research.indicators(get_db(), symbol, asof)))
+
+    @mcp.tool(annotations=READ_ONLY)
+    def get_correlations(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str,
+                         n: int = 10) -> dict:
+        """The tickers most correlated with one ticker over 252 sessions, with lead/lag and link candidates."""
+        idn = ident(agent_id, model_id, prompt_version)
+        return _research("get_correlations", idn, {"symbol": symbol, "n": n},
+                         lambda: mcp_research.correlations(get_db(), symbol, n))
+
+    @mcp.tool(annotations=READ_ONLY)
+    def get_score_history(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str,
+                          limit: int = 60) -> dict:
+        """The latest logged recommendations for one ticker: each recommender's action (strategies, ensemble,
+        site, learner), the inputs the learner saw, daily marks and the 1/3/6-month rewards joined so far."""
+        idn = ident(agent_id, model_id, prompt_version)
+        return _research("get_score_history", idn, {"symbol": symbol, "limit": limit},
+                         lambda: mcp_research.score_history(get_db(), symbol, limit))
+
+    @mcp.tool(annotations=READ_ONLY)
+    def get_research_report(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion) -> dict:
+        """The latest strategy validation report (per-strategy metrics, gate checks, stress tests, baselines,
+        overfitting diagnostics, caveats) and the sealed-holdout status."""
+        idn = ident(agent_id, model_id, prompt_version)
+        return _research("get_research_report", idn, {}, lambda: mcp_research.research_report(get_db()))
+
+    @mcp.tool(annotations=READ_ONLY)
+    def get_performance_report(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion,
+                               kind: str | None = None) -> dict:
+        """The latest performance report (kind: daily or weekly; default the newest): the learner's proof
+        status, 1/3/6-month leaderboards, completed retros, paper orders, safeguards, in markdown and data."""
+        idn = ident(agent_id, model_id, prompt_version)
+        return _research("get_performance_report", idn, {"kind": kind},
+                         lambda: mcp_research.performance_report(get_db(), kind))
 
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, idempotentHint=True, openWorldHint=False))
     def place_paper_order(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, account_id: str, symbol: str,

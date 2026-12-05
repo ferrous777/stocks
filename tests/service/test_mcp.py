@@ -54,7 +54,9 @@ def test_mcp_requires_a_bearer_api_key(db):
         assert bare.status_code == 200  # served directly, no redirect
         assert tools == {"get_outlook", "get_prediction", "get_market_structure", "get_recommendation", "get_scoreboard", "get_watchlist", "add_to_watchlist", "remove_from_watchlist",
                          "list_accounts", "get_account", "get_performance", "list_orders", "list_transactions",
-                         "upload_holdings", "place_paper_order", "cancel_order", "get_links"}
+                         "upload_holdings", "place_paper_order", "cancel_order", "get_links",
+                         "create_paper_account", "place_custom_paper_order",
+                         "list_profiles", "list_strategies", "run_strategy", "backtest", "simulate_trade", "estimate_odds", "get_price_history", "get_indicators", "get_correlations", "get_score_history", "get_research_report", "get_performance_report"}
 
 
 def test_agent_trades_a_paper_account_and_every_call_is_logged(db, world, monkeypatch):  # noqa: F811
@@ -85,14 +87,14 @@ def test_agent_trades_a_paper_account_and_every_call_is_logged(db, world, monkey
         assert again["replayed"] and again["id"] == o["id"]
         big, _ = _call(c, "place_paper_order", **IDENT, account_id="agent", symbol="NVDA", side="long", qty=100_000,
                        idempotency_key="agent-nvda-1", rationale="too big")
-        assert "risk limit" in big["rejected"]
+        assert any("risk limit" in w for w in big["warnings"]) and big["qty"] < 100_000      # warned, placed, sized to cash
         orders, _ = _call(c, "list_orders", **IDENT, account_id="agent")
-        assert [x["symbol"] for x in orders["orders"]] == ["SPY"]
+        assert sorted(x["symbol"] for x in orders["orders"]) == ["NVDA", "SPY"]
     logged = list(db.agent_decisions.find({}, {"_id": 0}))
     assert {d["tool"] for d in logged} >= {"get_outlook", "get_account", "place_paper_order", "list_orders"}
     assert all(d["agent_id"] == "claude-test" and d["model_id"] and d["prompt_version"] for d in logged)
     place = [d for d in logged if d["tool"] == "place_paper_order"]
-    assert place[0]["args"]["rationale"] and place[-1]["result"]["rejected"]
+    assert place[0]["args"]["rationale"] and place[-1]["result"]["order_id"]
 
 
 def test_paired_comparison_and_shadow_gate(db, world):  # noqa: F811
@@ -237,22 +239,24 @@ def test_adds_apply_at_once_and_removals_need_a_confirmed_preview(db, world, mon
         assert err and "already on the watch list" in msg
         wl, _ = _call(c, "get_watchlist", **IDENT)
         assert "ORLY" in [r["symbol"] for r in wl["watched"]]
-        # Removal: refused while a paper order needs the symbol's prices; otherwise previewed, then confirmed.
-        msg, err = _call(c, "remove_from_watchlist", **IDENT, symbol="NVDA")
-        assert err and "agent" in msg
-        for required in ("SPY", "^IRX", "QQQM"):   # the session clock, cash rate and benchmarks stay
-            msg, err = _call(c, "remove_from_watchlist", **IDENT, symbol=required)
-            assert err and "needs it" in msg
-        rv, _ = _call(c, "remove_from_watchlist", **IDENT, symbol="INTC")
-        assert db.symbols.find_one({"_id": "INTC"})["enabled"] is True
-        gone, err = _call(c, "remove_from_watchlist", **IDENT, symbol="INTC", confirm_token=rv["confirm_token"])
-        assert not err and gone["action"] == "removed"
+        # Removal: never refused and never asks. If paper orders or the service need the prices, they keep
+        # loading (keep_prices) and the result warns.
+        held, err = _call(c, "remove_from_watchlist", **IDENT, symbol="NVDA")
+        assert not err and any("agent" in w for w in held["warnings"])
+        assert db.symbols.find_one({"_id": "NVDA"})["keep_prices"] is True
+        for required in ("SPY", "^IRX", "QQQM"):   # the session clock, cash rate and benchmarks keep their prices
+            r, err = _call(c, "remove_from_watchlist", **IDENT, symbol=required)
+            assert not err and any("service needs it" in w for w in r["warnings"])
+            assert db.symbols.find_one({"_id": required})["keep_prices"] is True
+        gone, err = _call(c, "remove_from_watchlist", **IDENT, symbol="INTC")
+        assert not err and gone["action"] == "removed" and gone["warnings"] == []
+        assert db.symbols.find_one({"_id": "INTC"})["keep_prices"] is False
         doc = db.symbols.find_one({"_id": "INTC"})
         assert doc["enabled"] is False and db.bars.count_documents({"symbol": "INTC"}) > 0   # history kept
         wl, _ = _call(c, "get_watchlist", **IDENT)
         assert "INTC" in [r["symbol"] for r in wl["removed"]]
     tools = [d["tool"] for d in db.agent_decisions.find().sort("ts", 1)]
-    assert tools.count("add_to_watchlist") == 3 and tools.count("remove_from_watchlist") == 6
+    assert tools.count("add_to_watchlist") == 3 and tools.count("remove_from_watchlist") == 5
 
 
 def test_fidelity_holdings_upload_applies_directly_and_reconciles(db, world, monkeypatch):  # noqa: F811
@@ -289,32 +293,27 @@ def test_fidelity_holdings_upload_applies_directly_and_reconciles(db, world, mon
     logged = [d for d in db.agent_decisions.find({"tool": "upload_holdings"})]
     assert len(logged) == 4 and logged[1]["result"]["opening_balance"] is True
 
-def test_removed_symbols_take_no_paper_orders_and_removal_rechecks_orders(db, world):  # noqa: F811
+def test_removed_symbols_keep_prices_while_paper_orders_need_them(db, world):  # noqa: F811
     from stocks_service import mcp_ops
-    from stocks_service.accounts.service import AccountError
     broker.create_paper_account(db, account_id="agent", name="A", starting_cash=100_000.0, risk_profile="default@1",
                                 now=EVENING)
     mcp_ops.apply_remove(db, "INTC", EVENING)
-    with pytest.raises(AccountError, match="not on the watch list"):
-        broker.place_order(db, "agent", symbol="INTC", side="long", qty=1, idempotency_key="agent-intc-1",
-                           decided_by={}, now=EVENING)
-    # An order that lands after the preview's check still blocks the removal (checked in the same transaction).
-    broker.place_order(db, "agent", symbol="NVDA", side="long", qty=1, idempotency_key="agent-nvda-1",
-                       decided_by={}, now=EVENING)
-    preview = mcp_ops.preview_remove
-
-    def stale_preview(db_, sym, now):
-        db_.orders.update_many({}, {"$set": {"status": "cancelled"}})
-        p = preview(db_, sym, now)
-        db_.orders.update_many({}, {"$set": {"status": "open"}})
-        return p
-    mcp_ops.preview_remove = stale_preview
-    try:
-        with pytest.raises(mcp_ops.OpError, match="now has an open order"):
-            mcp_ops.apply_remove(db, "NVDA", EVENING)
-    finally:
-        mcp_ops.preview_remove = preview
-    assert db.symbols.find_one({"_id": "NVDA"})["enabled"] is True   # rolled back
+    mcp_ops.apply_remove(db, "QQQ", EVENING)
+    assert db.symbols.find_one({"_id": "INTC"})["keep_prices"] is False
+    # an order on a removed ticker is placed (with a warning) and its prices resume loading
+    res = broker.place_order(db, "agent", symbol="INTC", side="long", qty=1, idempotency_key="agent-intc-1",
+                             decided_by={}, now=EVENING)
+    assert any("not on the watch list" in w for w in res["warnings"])
+    assert db.symbols.find_one({"_id": "INTC"})["keep_prices"] is True
+    with pytest.raises(broker.AccountError, match="not on the watch list"):        # strict policies still refuse
+        broker.place_order(db, "agent", symbol="QQQ", side="long", qty=1, idempotency_key="agent-qqq-2",
+                           decided_by={}, now=EVENING, strict=True)
+    # once nothing needs them, the tick stops loading them
+    assert mcp_ops.release_kept_prices(db) == []
+    db.orders.update_many({"symbol": "INTC"}, {"$set": {"status": "cancelled"}})
+    assert mcp_ops.release_kept_prices(db) == ["INTC"]
+    from stocks_service.tick import PRICED
+    assert "INTC" not in {d["_id"] for d in db.symbols.find(PRICED)}
 
 
 def test_prediction_lists_every_strategy_and_the_intraday_range(db, world, monkeypatch):  # noqa: F811
@@ -423,7 +422,8 @@ def test_tools_declare_hints_so_clients_do_not_ask_before_reads(db):
         tools = {t["name"]: t.get("annotations") or {} for t in _rpc(c, "tools/list").json()["result"]["tools"]}
     reads = {n for n, a in tools.items() if a.get("readOnlyHint")}
     assert reads == {"get_outlook", "get_prediction", "get_market_structure", "get_recommendation", "get_scoreboard", "get_watchlist",
-                     "list_accounts", "get_account", "get_performance", "list_orders", "list_transactions", "get_links"}
+                     "list_accounts", "get_account", "get_performance", "list_orders", "list_transactions", "get_links",
+                     "list_profiles", "list_strategies", "run_strategy", "backtest", "simulate_trade", "estimate_odds", "get_price_history", "get_indicators", "get_correlations", "get_score_history", "get_research_report", "get_performance_report"}
     destructive = {n for n, a in tools.items() if a.get("destructiveHint")}
     assert destructive == {"remove_from_watchlist", "cancel_order"}
     # only add_to_watchlist reaches outside (the price source); everything else is this service's own data

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import math
 
 from bson import ObjectId
 from pymongo.database import Database
@@ -155,69 +156,197 @@ def account_book(db: Database, acc: dict, now: dt.datetime, session=None,
     return book, {"cash": st.cash, "reserved": reserved, "equity": equity, "free_cash": free, "positions": mv}
 
 
+def _eligible(decided: dt.date, now: dt.datetime) -> tuple[dt.date, dt.datetime, str | None]:
+    """The first session after ``decided`` that has not opened yet, its open, and a warning if that is later
+    than the session right after ``decided`` (the order was placed late: it waits for the next open)."""
+    nxt = sessions.next_session(decided)
+    late = None
+    while sessions.session_bounds(nxt)[0] <= now:
+        late = nxt
+        nxt = sessions.next_session(nxt)
+    warn = (f"the {late} session had already opened, so the order is for the {nxt} session instead" if late else None)
+    return nxt, sessions.session_bounds(nxt)[0], warn
+
+
+def _admit(db: Database, acc: dict, *, symbol: str, side: str, qty: int, row: dict, decided: dt.date,
+           now: dt.datetime, session, warnings: list[str]) -> tuple[int, CostProfile]:
+    """Every rule that used to refuse an order, as warnings (the owner wants warnings, not blocks). Returns
+    the quantity to place: the requested one, cut to the account's buying power if it cannot pay for it."""
+    account_id = acc["_id"]
+    doc = db.symbols.find_one_and_update({"_id": symbol}, {"$set": {"last_order_at": now}}, session=session)
+    if doc is None:
+        raise AccountError(f"{symbol} is not a known ticker; add it to the watch list first")
+    if doc.get("asset_class") not in ("equity", "etf") or doc.get("tradable") is False:
+        raise AccountError(f"{symbol} is a {doc.get('asset_class')} marked untradable: its daily NAV/price bars cannot "
+                           "simulate limit fills, so paper orders are not possible for it")
+    if doc.get("enabled") is False:
+        # Writing the symbol document serializes with a concurrent removal; its prices keep loading.
+        db.symbols.update_one({"_id": symbol}, {"$set": {"keep_prices": True}}, session=session)
+        warnings.append(f"{symbol} is not on the watch list; its prices keep loading while this account needs them")
+    if _date(acc["last_session_executed"]) < decided:
+        warnings.append("the account has not been processed through the decision session yet; the tick catches up "
+                        "before this order can fill")
+    held = ledger_state(db, account_id, now, session).qty(symbol)
+    opposite = "short" if side == "long" else "long"
+    if (held < -QTY_TOL if side == "long" else held > QTY_TOL) or db.orders.find_one(
+            {"account_id": account_id, "symbol": symbol, "side": opposite, "status": {"$in": list(OPEN_STATUSES)}},
+            session=session):
+        # The ledger nets holdings per ticker, so a long and a short in one ticker would net away the short's
+        # collateral; this is an accounting limit, not a policy.
+        raise AccountError(f"{symbol} already has an open {opposite} order or position in this account; a {side} "
+                           "cannot be held alongside it (holdings net per ticker). Close or cancel it first, or use "
+                           "another paper account")
+    if abs(held) > QTY_TOL or db.orders.find_one({"account_id": account_id, "symbol": symbol,
+                                                   "status": {"$in": list(OPEN_STATUSES)}}, session=session):
+        warnings.append(f"{symbol} already has an open {side} order or position in this account; this order adds to it")
+    cost = _cost(db, acc)
+    if side == "short" and cost.borrow_rate_annual is None:
+        raise AccountError(f"cost profile {cost.key} has no borrow rate, so a short cannot be simulated in this account")
+    profile = RiskProfile.from_doc(db.risk_profiles.find_one({"_id": acc["risk_profile"]}))
+    from .clusters import cluster_map, keys_for
+    cmap = cluster_map(db, decided.isoformat(), profile.corr_threshold)
+    book, _ = account_book(db, acc, now, session, profile, cmap)
+    series = SymbolSeries.from_db(db, symbol)
+    risk_allowed, why, _ = size_ticket(row, Book(book.equity, book.cash, book.gross, book.short, book.heat,
+                                                 dict(book.clusters)),
+                                       profile, keys=keys_for(symbol, *cmap), adv_usd=avg_dollar_volume(series, decided),
+                                       shortable=True)
+    if qty > risk_allowed:
+        warnings.append(f"qty {qty} is above the {acc['risk_profile']} risk limit of {risk_allowed} "
+                        f"({why[0] if why else 'risk limits'}); placed anyway")
+    limit = round(row["plan"]["entry_limit"], 2)
+    per_share = limit * (1 + (cost.half_spread_bps + cost.slippage_bps) / 10_000) + cost.commission_per_share
+    cash_cap = int(max(0.0, book.cash - cost.min_commission) // per_share)
+    if cash_cap < 1:
+        raise AccountError(f"the account has no buying power left (free cash {book.cash:,.2f}); cancel an order "
+                           "or wait for a position to close")
+    if qty > cash_cap:
+        warnings.append(f"qty cut from {qty} to {cash_cap}: that is all the free cash ({book.cash:,.2f}) pays for")
+        qty = cash_cap
+    return qty, cost
+
+
 def place_order(db: Database, account_id: str, *, symbol: str, side: str, qty: int, idempotency_key: str,
-                decided_by: dict, now: dt.datetime) -> dict:
-    """Place a DAY limit order for the next session from the latest outlook row (paper accounts only)."""
+                decided_by: dict, now: dt.datetime, strict: bool = False) -> dict:
+    """Place a DAY limit order from the latest outlook row (paper accounts only). Rules that would object
+    (placement window, paused source, risk limits, an existing position, unprocessed account) become
+    ``warnings`` on the result; only impossible requests (no plan, no cash, unknown ticker) are errors.
+    ``strict`` (the automatic baseline and strategy accounts) turns any warning back into a refusal, so those
+    reproducible comparison policies behave exactly as they always have."""
     if not isinstance(qty, int) or qty < 1:
         raise AccountError("qty must be a whole number of shares >= 1")
     out: dict = {}
 
     def txn(session):
+        warnings: list[str] = []
         acc = _paper_account(db, account_id, session)
         _lock_account(db, account_id, session)
         dup = db.orders.find_one({"account_id": account_id, "idempotency_key": idempotency_key}, session=session)
         if dup:
-            out.update(order=dup, replayed=True)
+            out.update(order=dup, replayed=True, warnings=dup.get("warnings", []))
             return
-        # Only watched symbols (their prices keep coming). Writing the symbol document makes this
-        # transaction conflict with a concurrent watch-list removal, so the two serialize.
-        if db.symbols.update_one({"_id": symbol, "enabled": {"$ne": False}}, {"$set": {"last_order_at": now}},
-                                 session=session).matched_count == 0:
-            raise AccountError(f"{symbol} is not on the watch list; paper orders need its future prices")
         o = latest_outlook(db)
         if o is None:
             raise NotFound("no outlook yet")
         row = next((r for r in o["rows"] if r["symbol"] == symbol and r["side"] == side), None)
+        if not strict:
+            # latest_outlook demotes rows of paused/retired sources; in warning mode the stored row (its own
+            # source and grade) is used and the pause is a warning instead.
+            run = db.outlook_runs.find_one({"_id": ObjectId(o["run_id"])}, {"rows": 1}, session=session) or {}
+            raw = next((r for r in run.get("rows", []) if r["symbol"] == symbol and r["side"] == side), None)
+            if raw is not None and raw.get("source") != (row or {}).get("source"):
+                warnings.append(f"{raw['source']} is paused or retired; its plan is used anyway")
+                row = raw
         if row is None or not row.get("plan"):
-            raise AccountError(f"{symbol} {side} has no plan in the {o['asof']} outlook")
-        if row["source"].startswith("signal:"):  # latest_outlook already demotes paused sources; re-check here
-            v = db.strategy_versions.find_one({"_id": row["source"].removeprefix("signal:")}, {"status": 1},
-                                              session=session)
-            if v and v.get("status") in ("paused", "retired"):
-                raise AccountError(f"{row['source']} is {v['status']}; it supplies no new entries")
-        deadline = dt.datetime.fromisoformat(row["placeable_until"])
-        if now >= deadline:
-            raise AccountError(f"placement window for the {o['asof']} outlook closed at {deadline.isoformat()}")
-        if _date(acc["last_session_executed"]) < dt.date.fromisoformat(o["asof"]):
-            raise AccountError("the account has not been processed through the outlook session yet; retry after the tick")
-        held = ledger_state(db, account_id, now, session).qty(symbol)
-        if abs(held) > QTY_TOL or db.orders.find_one({"account_id": account_id, "symbol": symbol,
-                                                       "status": {"$in": list(OPEN_STATUSES)}}, session=session):
-            raise AccountError(f"{symbol} already has an open order or position in this account")
+            raise AccountError(f"{symbol} {side} has no plan in the {o['asof']} outlook; use place_custom_paper_order "
+                               "with your own levels")
+        decided = dt.date.fromisoformat(o["asof"])
         p = row["plan"]
         limit, stop, target = round(p["entry_limit"], 2), round(p["stop"], 2), round(p["target"], 2)
-        plan = TradePlan(side, dt.date.fromisoformat(o["asof"]), limit, stop, target)  # validates ordering
-        cost = _cost(db, acc)
-        if side == "short" and cost.borrow_rate_annual is None:
-            raise AccountError(f"cost profile {cost.key} has no borrow rate, so this account cannot short")
-        profile = RiskProfile.from_doc(db.risk_profiles.find_one({"_id": acc["risk_profile"]}))
-        from .clusters import cluster_map, keys_for
-        cmap = cluster_map(db, o["asof"], profile.corr_threshold)
-        book, _ = account_book(db, acc, now, session, profile, cmap)
-        allowed, why = max_order_qty(row, book, profile, cost, keys_for(symbol, *cmap),
-                                     SymbolSeries.from_db(db, symbol), plan.decided)
-        if qty > allowed:
-            raise AccountError(f"qty {qty} exceeds the risk limit of {allowed} ({why})")
-        # Reservation: notional + entry costs (a buy's cash, or a short's 100% margin); <= free cash by construction.
-        reservation = qty * limit + entry_costs(cost, limit, qty)
+        plan = TradePlan(side, decided, limit, stop, target)  # validates ordering
+        eligible, deadline, late = _eligible(decided, now)
+        if late:
+            warnings.append(f"the {o['asof']} outlook's placement window had closed; {late}")
+        n, cost = _admit(db, acc, symbol=symbol, side=side, qty=qty, row=row, decided=decided, now=now,
+                         session=session, warnings=warnings)
+        reservation = n * limit + entry_costs(cost, limit, n)
         doc = {"_id": ObjectId(), "account_id": account_id, "idempotency_key": idempotency_key, "symbol": symbol,
-               "side": side, "qty": qty, "limit": limit, "stop": stop, "target": target, "atr": p["atr"],
-               "decided": _dt(plan.decided), "eligible_session": _dt(sessions.next_session(plan.decided)),
+               "side": side, "qty": n, "requested_qty": qty, "limit": limit, "stop": stop, "target": target,
+               "atr": p["atr"], "decided": _dt(plan.decided), "eligible_session": _dt(eligible),
                "outlook_asof": o["asof"], "grade": row["grade"], "source": row["source"],
                "exp_return_6m": row.get("exp_return_6m"), "placed_at": now, "placeable_until": deadline,
-               "status": "open", "reservation": reservation, "decided_by": decided_by, "events": []}
+               "status": "open", "reservation": reservation, "decided_by": decided_by, "events": [],
+               "warnings": warnings}
+        if strict and warnings:
+            raise AccountError(warnings[0])
         db.orders.insert_one(doc, session=session)
-        out.update(order=doc, replayed=False)
+        out.update(order=doc, replayed=False, warnings=warnings)
+
+    with db.client.start_session() as s:
+        s.with_transaction(txn)
+    return out
+
+
+def place_custom_order(db: Database, account_id: str, *, symbol: str, side: str, qty: int, entry_limit: float,
+                       stop: float, target: float, idempotency_key: str, decided_by: dict, now: dt.datetime,
+                       strict: bool = False) -> dict:
+    """An agent's own plan (not an outlook row): a DAY limit order with its own entry, stop and target, decided
+    at the last completed close, for the next session that has not opened. Same execution, costs and
+    scoring as every paper order; rules that would object become ``warnings`` (see ``_admit``)."""
+    if not isinstance(qty, int) or qty < 1:
+        raise AccountError("qty must be a whole number of shares >= 1")
+    from ..accounts.tickets import last_completed_session
+    from ..levels import atr_levels, LevelsUnavailable
+    from ..strategies.runner import load_view
+    out: dict = {}
+
+    def txn(session):
+        warnings: list[str] = []
+        acc = _paper_account(db, account_id, session)
+        _lock_account(db, account_id, session)
+        dup = db.orders.find_one({"account_id": account_id, "idempotency_key": idempotency_key}, session=session)
+        if dup:
+            out.update(order=dup, replayed=True, warnings=dup.get("warnings", []))
+            return
+        decided = last_completed_session(now)
+        last = db.bars.find_one({"symbol": symbol, "interval": "1d"}, sort=[("session", -1)], session=session)
+        if last is None:
+            raise AccountError(f"{symbol} has no price history; add it to the watch list first")
+        if last["session"].date() < decided:
+            decided = last["session"].date()
+            warnings.append(f"{symbol}'s latest bar is {decided}; the plan is dated to that close")
+        limit, stp, tgt = round(float(entry_limit), 2), round(float(stop), 2), round(float(target), 2)
+        if not all(math.isfinite(x) and x > 0 for x in (limit, stp, tgt)):
+            raise AccountError(f"entry_limit, stop and target must be positive prices (got {limit}, {stp}, {tgt})")
+        try:
+            plan = TradePlan(side, decided, limit, stp, tgt)
+        except ValueError as e:
+            raise AccountError(str(e)) from None
+        view = load_view(db, symbol, decided)
+        try:
+            a = atr_levels(view, side).atr             # sizing stresses gaps in ATR units, as for outlook rows
+        except LevelsUnavailable as e:
+            raise AccountError(str(e)) from None
+        close = float(view.c[-1])
+        eligible, deadline, late = _eligible(decided, now)
+        if late:
+            warnings.append(late)
+        row = {"symbol": symbol, "side": side, "plan": {"entry_limit": limit, "stop": stp, "target": tgt, "atr": a}}
+        n, cost = _admit(db, acc, symbol=symbol, side=side, qty=qty, row=row, decided=decided, now=now,
+                         session=session, warnings=warnings)
+        reservation = n * limit + entry_costs(cost, limit, n)
+        doc = {"_id": ObjectId(), "account_id": account_id, "idempotency_key": idempotency_key, "symbol": symbol,
+               "side": side, "qty": n, "requested_qty": qty, "limit": limit, "stop": stp, "target": tgt, "atr": a,
+               "decided": _dt(plan.decided), "eligible_session": _dt(eligible),
+               "outlook_asof": decided.isoformat(), "grade": None, "source": "agent:custom",
+               "sigma1": a / close, "close_at_decision": close,
+               "exp_return_6m": None, "placed_at": now, "placeable_until": deadline,
+               "status": "open", "reservation": reservation, "decided_by": decided_by, "events": [],
+               "warnings": warnings}
+        if strict and warnings:
+            raise AccountError(warnings[0])
+        db.orders.insert_one(doc, session=session)
+        out.update(order=doc, replayed=False, warnings=warnings)
 
     with db.client.start_session() as s:
         s.with_transaction(txn)
@@ -292,8 +421,12 @@ def _process_session(db: Database, acc: dict, d: dt.date, cost: CostProfile, cac
         s = series(o["symbol"])
         decided = o["decided"].date()
         plan = TradePlan(o["side"], decided, o["limit"], o["stop"], o["target"])
-        bars = [b for b in s.bars_after(decided, POLICY.timeout_sessions + 3) if b.session <= d]
-        oc = simulate_trade(plan, bars, o["eligible_session"].date(), POLICY)
+        eligible = o["eligible_session"].date()
+        # A late order waits for a later session than the one after its decision: its execution window starts
+        # at eligibility (prices stay on the decision date's split basis; the full holding horizon applies).
+        wait = len(sessions.sessions_between(decided, eligible)) - 1
+        bars = [b for b in s.bars_after(decided, wait + POLICY.timeout_sessions + 3) if eligible <= b.session <= d]
+        oc = simulate_trade(plan, bars, eligible, POLICY)
         f = _factor(s, decided, d)
         long = o["side"] == "long"
         if o["status"] == "open":
