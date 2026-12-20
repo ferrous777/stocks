@@ -3,11 +3,11 @@
 ## Dow quality/value portfolio research
 
 The `backtest_dow_quality_value` MCP tool evaluates a quarterly Dow 30 portfolio against SPY over
-the same dates. It uses a point-in-time membership history from January 2023 onward and SEC XBRL
+the same dates. It uses a point-in-time membership history from January 2023 through December 18, 2026 and SEC XBRL
 facts only when their filing dates are no later than each rebalance's information cutoff. The
 portfolio ranks profitability (ROE), balance-sheet strength (lower liabilities/assets), earnings
 yield and book-to-market by equal-weighted cross-sectional percentiles, selects the top 12 names,
-then weights them by market capitalization. The exact QuanterLab factor weights are not available,
+then weights them by estimated market capitalization (filed shares adjusted for subsequent splits times the component price). Nonpositive equity receives the lowest profitability rank. The exact QuanterLab factor weights are not available,
 so this is an explicitly disclosed approximation.
 
 Before running it:

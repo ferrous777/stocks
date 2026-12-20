@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
+from bisect import bisect_left, bisect_right
 import time
 import urllib.request
 from dataclasses import dataclass
@@ -19,6 +21,7 @@ SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 SEC_FACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
 FACT_CACHE_TTL = dt.timedelta(hours=24)
 HISTORICAL_START = dt.date(2023, 1, 1)
+MEMBERSHIP_THROUGH = dt.date(2026, 12, 18)
 HOLDINGS = 12
 
 # Roster as at 2023-01-01. Dated changes below come from S&P Dow Jones Indices
@@ -57,6 +60,8 @@ class Factors:
 def members_on(day: dt.date) -> tuple[str, ...]:
     if day < HISTORICAL_START:
         raise DataUnavailable(f"Dow membership history is only sourced from {HISTORICAL_START} onward")
+    if day > MEMBERSHIP_THROUGH:
+        raise DataUnavailable(f"Dow membership history must be updated beyond {MEMBERSHIP_THROUGH}")
     members = set(_INITIAL)
     for effective, added, removed in _MEMBERSHIP_CHANGES:
         if effective <= day:
@@ -102,7 +107,13 @@ def _sec_documents(db, symbols: tuple[str, ...], user_agent: str, now: dt.dateti
             continue
         if i:
             time.sleep(0.12)  # stay below the SEC's fair-access request rate
-        facts = _http_json(SEC_FACTS_URL.format(cik=cik), user_agent)
+        document = _http_json(SEC_FACTS_URL.format(cik=cik), user_agent)
+        # Full companyfacts responses for large issuers can exceed Mongo's document limit.
+        keep = {"Assets", "Liabilities", "StockholdersEquity", "NetIncomeLoss", "ProfitLoss",
+                "NetIncomeLossAttributableToParent", "EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding",
+                "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"}
+        facts = {"facts": {ns: {tag: data for tag, data in tags.items() if tag in keep}
+                           for ns, tags in document["facts"].items() if ns in {"dei", "us-gaap"}}}
         db.sec_company_facts.replace_one({"_id": cik},
                                          {"_id": cik, "symbol": symbol, "fetched_at": now, "facts": facts},
                                          upsert=True)
@@ -152,7 +163,7 @@ def _fact_rows(document: dict, tags: tuple[str, ...], units: tuple[str, ...], cu
 def _latest_value(document: dict, tags: tuple[str, ...], units: tuple[str, ...], cutoff: dt.date,
                   *, duration_days: tuple[int, int] | None = None, instant: bool = True) -> tuple[float, dt.date] | None:
     rows = _fact_rows(document, tags, units, cutoff, duration_days=duration_days, instant=instant)
-    if not rows:
+    if not rows or (cutoff - rows[-1]["end_date"]).days > 185:
         return None
     row = rows[-1]
     return float(row["val"]), row["filed_date"]
@@ -160,60 +171,63 @@ def _latest_value(document: dict, tags: tuple[str, ...], units: tuple[str, ...],
 
 def _net_income_ttm(document: dict, cutoff: dt.date) -> tuple[float, dt.date] | None:
     tags = ("NetIncomeLoss", "ProfitLoss", "NetIncomeLossAttributableToParent")
-    rows = _fact_rows(document, tags, ("USD",), cutoff, duration_days=(70, 110))
-    if len(rows) >= 4:
-        last_four = rows[-4:]
-        span = (last_four[-1]["end_date"] - last_four[0]["end_date"]).days
-        if len({row["end_date"] for row in last_four}) == 4 and 260 <= span <= 320:
-            return sum(float(row["val"]) for row in last_four), max(row["filed_date"] for row in last_four)
-
-    # Some filers report annual and year-to-date facts but omit a tagged Q4 quarter.
-    annual = _fact_rows(document, tags, ("USD",), cutoff, duration_days=(320, 400))
-    ytd = _fact_rows(document, tags, ("USD",), cutoff, duration_days=(70, 320))
-    if not annual or not ytd:
+    annual = _fact_rows(document, tags, ("USD",), cutoff, duration_days=(350, 380))
+    if not annual:
         return None
     fy = annual[-1]
-    current = next((row for row in reversed(ytd) if row["end_date"] > fy["end_date"]), None)
-    if current is None:
-        return float(fy["val"]), fy["filed_date"]
-    current_start = dt.date.fromisoformat(current["start"])
-    current_duration = (current["end_date"] - current_start).days
-    prior = min((row for row in ytd if row["end_date"] < fy["end_date"]
-                 and abs((row["end_date"] - current["end_date"]).days - 365) <= 10
-                 and abs((row["end_date"] - dt.date.fromisoformat(row["start"])).days - current_duration) <= 10),
-                key=lambda row: abs((row["end_date"] - current["end_date"]).days - 365), default=None)
-    if prior is None:
+    if (cutoff - fy["end_date"]).days > 550:
         return None
-    return float(fy["val"]) - float(prior["val"]) + float(current["val"]), max(
+    periods = _fact_rows(document, tags, ("USD",), cutoff, duration_days=(70, 300))
+    current_start = (fy["end_date"] + dt.timedelta(days=1)).isoformat()
+    current = next((row for row in reversed(periods) if row["start"] == current_start), None)
+    if current is None:
+        if (cutoff - fy["end_date"]).days > 185 or any(r["end_date"] > fy["end_date"] for r in periods):
+            return None
+        return float(fy["val"]), fy["filed_date"]
+    prior = next((row for row in reversed(periods) if row["start"] == fy["start"]
+                  and 355 <= (current["end_date"] - row["end_date"]).days <= 375), None)
+    if prior is None or (cutoff - current["end_date"]).days > 185:
+        return None
+    return float(fy["val"]) + float(current["val"]) - float(prior["val"]), max(
         fy["filed_date"], prior["filed_date"], current["filed_date"])
 
 
-def factors_as_of(symbol: str, document: dict, price: float, cutoff: dt.date) -> Factors | None:
+def factors_as_of(symbol: str, document: dict, price: float, cutoff: dt.date, splits=()) -> Factors | None:
     income = _net_income_ttm(document, cutoff)
     equity = _latest_value(document, ("StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"),
                            ("USD",), cutoff)
     assets = _latest_value(document, ("Assets",), ("USD",), cutoff)
     liabilities = _latest_value(document, ("Liabilities",), ("USD",), cutoff)
-    shares = _latest_value(document, ("EntityCommonStockSharesOutstanding",), ("shares",), cutoff)
+    share_rows = _fact_rows(document, ("EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"),
+                            ("shares",), cutoff, instant=True)
+    if not share_rows or (cutoff - share_rows[-1]["end_date"]).days > 185:
+        return None
+    row = share_rows[-1]
+    shares = (float(row["val"]) * math.prod(split.ratio for split in splits
+              if row["end_date"] < split.ex_date <= cutoff), row["filed_date"])
     if not all((income, equity, assets, liabilities, shares)):
         return None
     share_count = shares[0]
-    if price <= 0 or share_count <= 0 or equity[0] <= 0 or assets[0] <= 0:
+    if price <= 0 or share_count <= 0 or assets[0] <= 0:
         return None
     return Factors(symbol, price * share_count, income[0], equity[0], assets[0], liabilities[0],
                    max(income[1], equity[1], assets[1], liabilities[1], shares[1]))
 
 
 def _percentiles(values: dict[str, float], *, higher_better: bool) -> dict[str, float]:
-    ordered = sorted(values, key=lambda s: (values[s], s), reverse=higher_better)
-    n = len(ordered)
-    return {symbol: 1.0 if n == 1 else 1.0 - index / (n - 1) for index, symbol in enumerate(ordered)}
+    ordered = sorted(values.values())
+    ranks = {}
+    for symbol, value in values.items():
+        midpoint = (bisect_left(ordered, value) + bisect_right(ordered, value) - 1) / 2
+        percentile = midpoint / (len(ordered) - 1) if len(ordered) > 1 else 0.5
+        ranks[symbol] = percentile if higher_better else 1 - percentile
+    return ranks
 
 
 def rank(factors: list[Factors]) -> list[dict]:
     if len(factors) != 30:
         raise DataUnavailable(f"Need complete point-in-time factor data for 30 Dow names; got {len(factors)}")
-    roe = {f.symbol: f.net_income / f.equity for f in factors}
+    roe = {f.symbol: (f.net_income / f.equity if f.equity > 0 else -math.inf) for f in factors}
     debt_ratio = {f.symbol: f.liabilities / f.assets for f in factors}
     earnings_yield = {f.symbol: f.net_income / f.market_cap for f in factors}
     book_to_market = {f.symbol: f.equity / f.market_cap for f in factors}
@@ -225,7 +239,7 @@ def rank(factors: list[Factors]) -> list[dict]:
     for f in factors:
         quality = (quality_profit[f.symbol] + quality_finance[f.symbol]) / 2
         value = (value_earnings[f.symbol] + value_book[f.symbol]) / 2
-        out.append({"symbol": f.symbol, "market_cap": f.market_cap, "roe": roe[f.symbol],
+        out.append({"symbol": f.symbol, "market_cap": f.market_cap, "roe": roe[f.symbol] if f.equity > 0 else None,
                     "liabilities_to_assets": debt_ratio[f.symbol], "earnings_yield": earnings_yield[f.symbol],
                     "book_to_market": book_to_market[f.symbol], "quality_score": quality,
                     "value_score": value, "score": (quality + value) / 2})
@@ -243,7 +257,7 @@ def rank_as_of(db, series: dict[str, SymbolSeries], cutoff: dt.date, *, user_age
         if not s or not s.has_bar(cutoff):
             missing.append(f"{symbol}: missing price bar on {cutoff}")
             continue
-        f = factors_as_of(symbol, docs[symbol], s.close_on_basis(cutoff, cutoff), cutoff)
+        f = factors_as_of(symbol, docs[symbol], s.close_on_basis(cutoff, cutoff), cutoff, s.splits)
         if f is None:
             missing.append(f"{symbol}: missing/invalid filed fundamentals or shares as of {cutoff}")
         else:
@@ -254,6 +268,8 @@ def rank_as_of(db, series: dict[str, SymbolSeries], cutoff: dt.date, *, user_age
 
 
 def _daily_total_return(series: SymbolSeries, previous: dt.date, current: dt.date) -> float:
+    if not series.has_bar(previous):
+        raise DataUnavailable(f"{series.symbol} has no price bar on {previous}")
     if not series.has_bar(current):
         raise DataUnavailable(f"{series.symbol} has no price bar on {current}")
     start = series.close_on_basis(previous, previous)
@@ -269,7 +285,7 @@ def backtest(db, *, start: dt.date, end: dt.date, initial: float, user_agent: st
     """Run a quarterly, market-cap-weighted top-12 portfolio using only data filed by each rebalance."""
     from .. import sessions
     from . import baselines, stats
-    from .protocol import BASE_COST, load_universe
+    from .protocol import BASE_COST
 
     if start >= end:
         raise DataUnavailable("start must be before end")
@@ -278,9 +294,9 @@ def backtest(db, *, start: dt.date, end: dt.date, initial: float, user_agent: st
     days = sessions.sessions_between(start, end)
     if len(days) < 2:
         raise DataUnavailable("backtest needs at least two trading sessions")
-    universe, _ = load_universe(db)
     required = set().union(*(set(members_on(d)) for d in days)) | {"SPY", "^IRX"}
-    missing_symbols = sorted(required - universe.keys())
+    universe = {symbol: SymbolSeries.from_db(db, symbol) for symbol in sorted(required)}
+    missing_symbols = [symbol for symbol, history in universe.items() if not history.sessions]
     if missing_symbols:
         raise DataUnavailable(f"price history is not loaded for required symbols: {missing_symbols}")
 
@@ -293,11 +309,14 @@ def backtest(db, *, start: dt.date, end: dt.date, initial: float, user_agent: st
     schedules = []
     for index in rebalance_indices:
         day = days[index]
-        prior = max((d for d in universe["SPY"].sessions if d < day), default=None)
+        prior = sessions.session_after_n(day, -1)
         if prior is None:
             raise DataUnavailable(f"no prior SPY close is available for the {day} rebalance")
         ranked = rank_as_of(db, universe, prior, user_agent=user_agent, now=now, membership_date=day)
         chosen = ranked[:HOLDINGS]
+        for item in chosen:
+            if not universe[item["symbol"]].has_bar(day):
+                raise DataUnavailable(f"missing execution close for {item['symbol']} on {day}")
         total_cap = sum(item["market_cap"] for item in chosen)
         weights = {item["symbol"]: item["market_cap"] / total_cap for item in chosen}
         target_by_index[index] = weights
@@ -305,27 +324,19 @@ def backtest(db, *, start: dt.date, end: dt.date, initial: float, user_agent: st
                           "holdings": [{**item, "weight": weights[item["symbol"]]} for item in chosen]})
 
     equity = [float(initial)]
-    current_weights: dict[str, float] = {}
-    turnover_total = 0.0
+    current_weights = target_by_index[0]
+    turnover_total = 1.0
     transaction_cost = (BASE_COST.half_spread_bps + BASE_COST.slippage_bps) / 10_000
     for i in range(1, len(days)):
         previous, day = days[i - 1], days[i]
-        if not current_weights:
-            # The first rebalance is at the first session close; its weights apply next session.
-            current_weights = target_by_index.get(0, {})
-            if not current_weights:
-                raise DataUnavailable("initial Dow portfolio could not be formed")
-            turnover = 1.0
-            turnover_total += turnover
-        daily_return = 0.0
-        for symbol, weight in current_weights.items():
-            daily_return += weight * _daily_total_return(universe[symbol], previous, day)
-        equity.append(equity[-1] * (1 + daily_return))
+        growth = {symbol: 1 + _daily_total_return(universe[symbol], previous, day)
+                  for symbol in current_weights}
+        gross = sum(weight * growth[symbol] for symbol, weight in current_weights.items())
+        equity.append(equity[-1] * gross)
         if i == 1:
             # Include initial entry costs in the first period without changing the return denominator.
             equity[-1] *= 1 - transaction_cost
-        gross = 1 + daily_return
-        current_weights = {symbol: weight * (1 + _daily_total_return(universe[symbol], previous, day)) / gross
+        current_weights = {symbol: weight * growth[symbol] / gross
                            for symbol, weight in current_weights.items()}
         if i in target_by_index:
             target = target_by_index[i]

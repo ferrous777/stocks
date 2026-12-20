@@ -311,7 +311,14 @@ def backtest_dow_quality_value(db: Database, *, start: str, end: str, initial: f
         raise OpError("start and end are required dates in YYYY-MM-DD format")
     if not isinstance(initial, (int, float)) or not math.isfinite(initial) or initial < 1_000 or initial > 1e9:
         raise OpError("initial must be between 1,000 and 1,000,000,000")
-    holdout_used = _holdout_check(db, first, last, "backtest_dow_quality_value", agent)
+    from .research.dow_quality_value import HISTORICAL_START, MEMBERSHIP_THROUGH
+    if not HISTORICAL_START <= first < last <= MEMBERSHIP_THROUGH:
+        raise OpError(f"require {HISTORICAL_START} <= start < end <= {MEMBERSHIP_THROUGH} for dated Dow coverage")
+    days = sessions.sessions_between(first, last)
+    if len(days) < 2:
+        raise OpError("backtest needs at least two trading sessions")
+    prior = sessions.session_after_n(days[0], -1)
+    holdout_used = _holdout_check(db, prior, days[-1], "backtest_dow_quality_value", agent)
     try:
         result = run_dow_backtest(db, start=first, end=last, initial=float(initial),
                                   user_agent=get_settings().sec_user_agent,
