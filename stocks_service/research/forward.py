@@ -32,7 +32,7 @@ from .series import SymbolSeries
 from .tuning import GRID, WEIGHTS, _metrics, rank_scores
 
 METHOD = "forward_test@1"
-MIN_TEST_SESSIONS = 40          # the paired bootstrap needs two 20-session blocks
+MIN_TEST_SESSIONS = 41          # 40 daily returns: the paired bootstrap needs two 20-session blocks
 MIN_TUNING_SESSIONS = 126
 
 

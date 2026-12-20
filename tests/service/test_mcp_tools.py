@@ -329,8 +329,14 @@ def test_forward_test_defaults_and_explicit_errors(db, world):  # noqa: F811
         assert ft["test_window"]["end"] == "2025-03-31" and ft["test_window"]["sessions"] == 252
         assert ft["holdout_used"]["warning"].startswith("this run used prices from the sealed holdout")
         assert db.holdout_accesses.count_documents({"tool": "forward_test"}) == 1
+        short, err = _call(c, "forward_test", **IDENT, strategy="momentum@1", symbol="SPY", test_start="2023-07-03",
+                           test_end="2023-08-29")                          # exactly the minimum: 41 sessions
+        assert not err and short["test_window"]["sessions"] == 41, short
+        msg, err = _call(c, "forward_test", **IDENT, strategy="momentum@1", symbol="SPY", test_start="2023-07-03",
+                         test_end="2023-08-28")
+        assert err and "has 40 sessions; at least 41 are needed" in msg
         for bad, needle in ((dict(strategy="nope@9"), "unknown strategy"),
-                            (dict(test_start="2024-01-02", test_end="2024-01-31"), "at least 40 are needed"),
+                            (dict(test_start="2024-01-02", test_end="2024-01-31"), "at least 41 are needed"),
                             (dict(tune_years=0), "tune_years must be between 1 and 10"),
                             (dict(test_start="2022-01-03", test_end="2022-12-30", tune_years=5), "history starts"),
                             (dict(test_end="2030-01-02"), "test_end 2030-01-02 is after that"),

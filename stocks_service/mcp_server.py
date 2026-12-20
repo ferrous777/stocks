@@ -739,7 +739,7 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
         chosen on the tune_years (1-10, default 3) before the test window, using only that data, then the chosen
         settings are backtested on the test window alone and compared with buying and holding the same ticker
         over the same sessions. test_start/test_end are YYYY-MM-DD; by default the test window is the last 252
-        sessions through the ticker's latest bar; it needs at least 40 sessions. One position at a time, sized
+        sessions through the ticker's latest bar; it needs at least 41 sessions. One position at a time, sized
         by max_position_pct of equity (default 1.0) and risk_per_trade (default 0.1), with the production
         execution, cost, borrow and dividend model. Returns the exact test and tuning windows, the settings
         selected (and every candidate's tuning score), the benchmark, rounded return and risk metrics for both,
