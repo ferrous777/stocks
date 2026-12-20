@@ -36,6 +36,8 @@ class Settings(BaseSettings):
         "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     )
     yahoo_timeout_seconds: float = 30.0
+    # SEC fair-access identification; required only by point-in-time fundamental research.
+    sec_user_agent: str = ""
     # Raw overnight move (|log(open/prev_close)|) above which a daily bar with no
     # corporate action on file quarantines the symbol for manual review.
     unexplained_gap_log_threshold: float = 0.47  # ~ +60% / -37%

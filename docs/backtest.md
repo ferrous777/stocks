@@ -1,5 +1,31 @@
 # Backtesting Documentation
 
+## Dow quality/value portfolio research
+
+The `backtest_dow_quality_value` MCP tool evaluates a quarterly Dow 30 portfolio against SPY over
+the same dates. It uses a point-in-time membership history from January 2023 through December 18, 2026 and SEC XBRL
+facts only when their filing dates are no later than each rebalance's information cutoff. The
+portfolio ranks profitability (ROE), balance-sheet strength (lower liabilities/assets), earnings
+yield and book-to-market by equal-weighted cross-sectional percentiles, selects the top 12 names,
+then weights them by estimated market capitalization (filed shares adjusted for subsequent splits times the component price). Nonpositive equity receives the lowest profitability rank. The exact QuanterLab factor weights are not available,
+so this is an explicitly disclosed approximation.
+
+Before running it:
+
+1. Set `STOCKS_SEC_USER_AGENT` to an application name and a monitored contact email, per SEC fair-access guidance.
+2. Load daily price history and corporate actions for all Dow members used in the requested window, plus SPY and ^IRX.
+3. Call `backtest_dow_quality_value` with `start`, `end` and optional `initial` capital.
+
+The run stops with a specific error if a constituent price, SEC fact or required filing-date record is
+missing. Membership and SEC source URLs are returned with each result. The tool is research-only and
+places no orders. It does not support periods before 2023-01-01 because a sourced point-in-time Dow
+membership roster is not included before that date. The membership baseline follows the current
+[S&P Dow Jones Indices constituent page](https://www.spglobal.com/spdji/en/indices/equity/dow-jones-industrial-average/)
+with dated changes from S&P's [February 2024](https://press.spglobal.com/2024-02-20-Amazon-com-Set-to-Join-Dow-Jones-Industrial-Average-Uber-to-Join-Dow-Jones-Transportation-Average),
+[November 2024](https://press.spglobal.com/2024-11-01-NVIDIA-and-Sherwin-Williams-Set-to-Join-Dow-Jones-Industrial-Average-Vistra-to-Join-Dow-Jones-Utility-Average),
+and [June 2026](https://press.spglobal.com/2026-06-23-Alphabet-Set-to-Join-and-Honeywell-International-to-Remain-in-Dow-Jones-Industrial-Average)
+announcements. Filing facts come from the [SEC EDGAR APIs](https://www.sec.gov/search-filings/edgar-application-programming-interfaces).
+
 ## Overview
 The backtesting system allows you to test trading strategies against historical market data and compare their performance against a buy-and-hold strategy.
 
