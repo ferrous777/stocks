@@ -203,6 +203,103 @@ def backtest(db: Database, strategy: str, *, symbols: list[str] | None, start: s
     }))
 
 
+FORWARD_DEFAULT_TEST_SESSIONS = 252
+FORWARD_MAX_TUNE_YEARS = 10
+
+
+def _rounded(x, places: int = 4):
+    if isinstance(x, float):
+        return round(x, places)
+    if isinstance(x, dict):
+        return {k: _rounded(v, places) for k, v in x.items()}
+    if isinstance(x, (list, tuple)):
+        return [_rounded(v, places) for v in x]
+    return x
+
+
+def forward_test(db: Database, strategy: str, *, symbol: str, test_start: str | None = None,
+                 test_end: str | None = None, tune_years: int = 3, initial: float = 100_000.0,
+                 risk_per_trade: float = 0.1, max_position_pct: float = 1.0, allow_short: bool = True,
+                 agent: dict | None = None) -> dict:
+    """Tune one algorithm's ATR stop/target on the years before a test window, then backtest the chosen
+    settings on the test window only and compare them with buying and holding the same ticker over the same
+    sessions (``research.forward``). Reads stored bars only; places no order."""
+    from .outlook.build import latest_cost_profile
+    from .research import forward
+    from .research.backtest import DataCoverageError, PolicyParams, run_backtest
+    from .research.protocol import load_universe
+    from .sim.execution import DEFAULT_POLICY
+    from .strategies import get_spec
+    from .strategies.base import UnknownStrategy
+    from .strategies.runner import LOOKBACK_BARS
+    try:
+        get_spec(strategy)
+    except UnknownStrategy as e:
+        raise OpError(str(e)) from None
+    sym = _watched(db, symbol)
+    if not 1 <= tune_years <= FORWARD_MAX_TUNE_YEARS:
+        raise OpError(f"tune_years must be between 1 and {FORWARD_MAX_TUNE_YEARS}")
+    for name, val, lo, hi in (("initial", initial, 1_000, 1e9), ("risk_per_trade", risk_per_trade, 0.0001, 0.1),
+                              ("max_position_pct", max_position_pct, 0.01, 1)):
+        if not lo <= val <= hi:
+            raise OpError(f"{name} must be between {lo} and {hi}")
+    last = _last_bar(db, sym)["session"].date()
+    te = _date(test_end, "test_end") or last
+    if te > last:
+        raise OpError(f"{sym} has bars through {last}; test_end {te} is after that")
+    ts = _date(test_start, "test_start")
+    if ts is None:
+        recent = sessions.sessions_between(te - dt.timedelta(days=FORWARD_DEFAULT_TEST_SESSIONS * 2), te)
+        ts = recent[-FORWARD_DEFAULT_TEST_SESSIONS]
+    if ts >= te:
+        raise OpError("test_start must be before test_end")
+    if (te - ts).days > MAX_BACKTEST_YEARS * 366:
+        raise OpError(f"at most {MAX_BACKTEST_YEARS} years per test window")
+    try:
+        w = forward.windows(ts, te, tune_years)
+    except ValueError as err:
+        raise OpError(str(err)) from None
+    uni, tradable = load_universe(db)
+    if sym not in tradable:
+        raise OpError(f"{sym} is not tradable in the universe (not an equity/ETF, or not tradable)")
+    first_bar = uni[sym].sessions[0]
+    if first_bar > w.tuning[0]:
+        raise OpError(f"{sym}'s stored history starts {first_bar}; the {tune_years}-year tuning window needs bars "
+                      f"from {w.tuning[0]} (use a later test_start or fewer tune_years)")
+    cost = latest_cost_profile(db, "market")
+    if cost is None:
+        raise OpError("no 'market' cost profile exists; create one first (see list_cost_profiles)")
+    warm = sessions.sessions_between(w.tuning[0] - dt.timedelta(days=int(LOOKBACK_BARS * 1.6)), w.tuning[0])
+    first_read = warm[-(LOOKBACK_BARS + 1)] if len(warm) > LOOKBACK_BARS else warm[0]
+    reads_until = sessions.session_after_n(w.test[1], DEFAULT_POLICY.timeout_sessions + 3) or w.test[1]
+    holdout_used = _holdout_check(db, first_read, reads_until, "forward_test", agent)
+    base = PolicyParams(max_positions=1, risk_per_trade=risk_per_trade, max_position_pct=max_position_pct,
+                        allow_short=allow_short)
+    try:
+        sel = forward.select(uni, sym, strategy, w.tuning, cost, base, initial)
+        chosen = forward._levels(base, sel["chosen"]["stop_atr"], sel["chosen"]["target_atr"])
+        r = run_backtest(uni, [sym], uni["^IRX"], strategy, w.test[0], w.test[1], cost, params=chosen, initial=initial)
+        ev = forward.evaluate_forward(uni, sym, r)
+    except (DataCoverageError, ValueError) as err:
+        raise OpError(f"forward test could not run: {err}") from None
+    return _rounded(_finite(jsonable({
+        "method": forward.METHOD, "strategy": strategy, "symbol": sym,
+        "test_window": {"start": r.start, "end": r.end, "sessions": len(r.dates)},
+        "tuning_window": {"start": w.tuning[0], "end": w.tuning[1],
+                          "sessions": len(sessions.sessions_between(*w.tuning)),
+                          "ends_before_test": w.tuning[1] < r.start},
+        "selected_settings": {**sel["chosen"], "chosen_is_default": sel["chosen_is_default"]},
+        "selection": sel,
+        "params": dataclasses.asdict(chosen), "cost_profile": cost.key, "execution_policy": r.execution_policy,
+        "initial": initial, "benchmark": ev["benchmark"]["name"],
+        "result": ev["strategy"], "buy_and_hold": ev["benchmark"], "excess_vs_buy_and_hold": ev["excess_vs_benchmark"],
+        "trades": len(r.trades),
+        "holdout_used": holdout_used,
+        "note": "Settings were chosen on the tuning window only and judged on the test window that follows it. One "
+                "forward window is a single sample: read the excess interval, not just its mean. Nothing was traded.",
+    })))
+
+
 def simulate_trade(db: Database, symbol: str, side: str, entry_limit: float, stop: float, target: float,
                    decided: str, timeout_sessions: int = 126, agent: dict | None = None) -> dict:
     """Replay one plan on real prices: a DAY limit entry on the session after ``decided``, then the stop,
