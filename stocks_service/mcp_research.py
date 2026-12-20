@@ -300,6 +300,30 @@ def forward_test(db: Database, strategy: str, *, symbol: str, test_start: str | 
     })))
 
 
+def backtest_dow_quality_value(db: Database, *, start: str, end: str, initial: float = 100_000.0,
+                              agent: dict | None = None) -> dict:
+    """Research-only quarterly Dow quality/value portfolio, evaluated against SPY on the same dates."""
+    from .research.dow_quality_value import DataUnavailable, backtest as run_dow_backtest
+    from .settings import get_settings
+
+    first, last = _date(start, "start"), _date(end, "end")
+    if first is None or last is None:
+        raise OpError("start and end are required dates in YYYY-MM-DD format")
+    if not isinstance(initial, (int, float)) or not math.isfinite(initial) or initial < 1_000 or initial > 1e9:
+        raise OpError("initial must be between 1,000 and 1,000,000,000")
+    holdout_used = _holdout_check(db, first, last, "backtest_dow_quality_value", agent)
+    try:
+        result = run_dow_backtest(db, start=first, end=last, initial=float(initial),
+                                  user_agent=get_settings().sec_user_agent,
+                                  now=dt.datetime.now(dt.timezone.utc))
+    except (DataUnavailable, ValueError) as exc:
+        raise OpError(str(exc)) from None
+    result["holdout_used"] = holdout_used
+    result["note"] = ("This is a research approximation based on an equal-weight factor composite, not a forecast or a trade recommendation. "
+                      "SEC facts are cutoff by filing date, and incomplete source data stops the run.")
+    return _finite(jsonable(result))
+
+
 def simulate_trade(db: Database, symbol: str, side: str, entry_limit: float, stop: float, target: float,
                    decided: str, timeout_sessions: int = 126, agent: dict | None = None) -> dict:
     """Replay one plan on real prices: a DAY limit entry on the session after ``decided``, then the stop,

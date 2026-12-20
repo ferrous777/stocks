@@ -57,6 +57,8 @@ Example: {"agent_id": "chatgpt", "model_id": "unknown", "prompt_version": "v1"}
                     sizing/level parameters; returns metrics and comparisons with cash, SPY, QQQ
   forward_test      tune an algorithm's settings on the years before a test window, then judge them on
                     that window alone against buying and holding the same ticker over the same dates
+  backtest_dow_quality_value  quarterly, point-in-time Dow quality/value portfolio versus SPY; reads
+                    SEC filing facts and dated Dow membership, and fails if required data is missing
   simulate_trade    replay one entry/stop/target plan on real prices, after costs
   estimate_odds     time-to-target and target/stop-first odds for your own levels
   get_price_history daily OHLCV bars
@@ -729,6 +731,26 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
         return await anyio.to_thread.run_sync(lambda: _research(
             "backtest", idn, {"strategy": strategy, **kw}, lambda: mcp_research.backtest(get_db(), strategy, **kw, agent=idn),
             lambda r: {"final_equity": r.get("final_equity"), "trades": (r.get("evaluation") or {}).get("trades")}))
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True,
+                                          openWorldHint=True))
+    async def backtest_dow_quality_value(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion,
+                                         start: str, end: str, initial: float = 100_000.0) -> dict:
+        """Backtest a quarterly Dow 30 quality/value portfolio against SPY over the same dates.
+
+        Uses SEC XBRL facts only after their filing dates and a dated Dow membership history. The
+        equal-weight percentile composite is an explicit approximation of the source strategy's
+        qualitative description; it is not represented as QuanterLab's undisclosed exact formula.
+        Requires STOCKS_SEC_USER_AGENT and stored price bars for all historical members. Missing
+        point-in-time facts or price coverage causes a clear error. Research only; no orders are placed."""
+        idn = ident(agent_id, model_id, prompt_version)
+        args = {"start": start, "end": end, "initial": initial}
+        import anyio
+        return await anyio.to_thread.run_sync(lambda: _research(
+            "backtest_dow_quality_value", idn, args,
+            lambda: mcp_research.backtest_dow_quality_value(get_db(), start=start, end=end,
+                                                            initial=initial, agent=idn),
+            lambda r: {"final_equity": r.get("final_equity"), "rebalances": len(r.get("rebalances", []))}))
 
     @mcp.tool(annotations=READ_ONLY)
     async def forward_test(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, strategy: str,
