@@ -749,7 +749,8 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
         return await anyio.to_thread.run_sync(lambda: _research(
             "backtest_dow_quality_value", idn, args,
             lambda: mcp_research.backtest_dow_quality_value(get_db(), start=start, end=end,
-                                                            initial=initial, agent=idn),
+                                                            initial=initial, agent=idn,
+                                                            user_agent=get_settings().sec_user_agent),
             lambda r: {"final_equity": r.get("final_equity"), "rebalances": len(r.get("rebalances", []))}))
 
     @mcp.tool(annotations=READ_ONLY)

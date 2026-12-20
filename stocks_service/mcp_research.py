@@ -301,10 +301,9 @@ def forward_test(db: Database, strategy: str, *, symbol: str, test_start: str | 
 
 
 def backtest_dow_quality_value(db: Database, *, start: str, end: str, initial: float = 100_000.0,
-                              agent: dict | None = None) -> dict:
+                              user_agent: str, agent: dict | None = None) -> dict:
     """Research-only quarterly Dow quality/value portfolio, evaluated against SPY on the same dates."""
     from .research.dow_quality_value import DataUnavailable, backtest as run_dow_backtest
-    from .settings import get_settings
 
     first, last = _date(start, "start"), _date(end, "end")
     if first is None or last is None:
@@ -321,7 +320,7 @@ def backtest_dow_quality_value(db: Database, *, start: str, end: str, initial: f
     holdout_used = _holdout_check(db, prior, days[-1], "backtest_dow_quality_value", agent)
     try:
         result = run_dow_backtest(db, start=first, end=last, initial=float(initial),
-                                  user_agent=get_settings().sec_user_agent,
+                                  user_agent=user_agent,
                                   now=dt.datetime.now(dt.timezone.utc))
     except (DataUnavailable, ValueError) as exc:
         raise OpError(str(exc)) from None
