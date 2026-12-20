@@ -56,7 +56,7 @@ def test_mcp_requires_a_bearer_api_key(db):
                          "list_accounts", "get_account", "get_performance", "list_orders", "list_transactions",
                          "upload_holdings", "place_paper_order", "cancel_order", "get_links",
                          "create_paper_account", "place_custom_paper_order",
-                         "list_profiles", "list_strategies", "run_strategy", "backtest", "simulate_trade", "estimate_odds", "get_price_history", "get_indicators", "get_correlations", "get_score_history", "get_research_report", "get_performance_report"}
+                         "list_profiles", "list_strategies", "run_strategy", "backtest", "forward_test", "simulate_trade", "estimate_odds", "get_price_history", "get_indicators", "get_correlations", "get_score_history", "get_research_report", "get_performance_report"}
 
 
 def test_agent_trades_a_paper_account_and_every_call_is_logged(db, world, monkeypatch):  # noqa: F811
@@ -423,7 +423,7 @@ def test_tools_declare_hints_so_clients_do_not_ask_before_reads(db):
     reads = {n for n, a in tools.items() if a.get("readOnlyHint")}
     assert reads == {"get_outlook", "get_prediction", "get_market_structure", "get_recommendation", "get_scoreboard", "get_watchlist",
                      "list_accounts", "get_account", "get_performance", "list_orders", "list_transactions", "get_links",
-                     "list_profiles", "list_strategies", "run_strategy", "backtest", "simulate_trade", "estimate_odds", "get_price_history", "get_indicators", "get_correlations", "get_score_history", "get_research_report", "get_performance_report"}
+                     "list_profiles", "list_strategies", "run_strategy", "backtest", "forward_test", "simulate_trade", "estimate_odds", "get_price_history", "get_indicators", "get_correlations", "get_score_history", "get_research_report", "get_performance_report"}
     destructive = {n for n, a in tools.items() if a.get("destructiveHint")}
     assert destructive == {"remove_from_watchlist", "cancel_order"}
     # only add_to_watchlist reaches outside (the price source); everything else is this service's own data

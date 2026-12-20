@@ -258,3 +258,89 @@ def test_backtest_warm_up_reads_are_disclosed_and_the_universe_is_bounded(db, wo
         monkeypatch.setattr(mcp_research, "MAX_BACKTEST_SYMBOLS", 2)
         msg, err = _call(c, "backtest", **IDENT, strategy="macd@1", start="2021-01-04", end="2021-06-30")
         assert err and "symbols per backtest" in msg                          # the default universe counts too
+
+
+# --- forward-tested backtests ----------------------------------------------------------------------------
+
+def _decimals_ok(x, places=4):
+    if isinstance(x, float):
+        return round(x, places) == x
+    if isinstance(x, dict):
+        return all(_decimals_ok(v, places) for v in x.values())
+    if isinstance(x, list):
+        return all(_decimals_ok(v, places) for v in x)
+    return True
+
+
+def test_forward_test_tunes_before_the_window_and_compares_with_buy_and_hold_on_the_same_dates(db, world):  # noqa: F811
+    orders_before = db.orders.count_documents({})
+    with _client(db) as c:
+        ft, err = _call(c, "forward_test", **IDENT, strategy="momentum@1", symbol="spy", test_start="2023-07-03",
+                        test_end="2024-03-28", tune_years=3)
+    assert not err, ft
+    assert ft["method"] == "forward_test@1" and ft["symbol"] == "SPY"
+    assert ft["test_window"] == {"start": "2023-07-03", "end": "2024-03-28", "sessions": 187}
+    tw = ft["tuning_window"]
+    assert tw["end"] == "2023-06-30" and tw["start"] == "2020-07-01" and tw["ends_before_test"] is True
+    # the benchmark is the same ticker held over exactly the test sessions
+    bh = ft["buy_and_hold"]
+    assert ft["benchmark"] == "buy and hold SPY" == bh["name"]
+    assert (bh["start"], bh["end"], bh["sessions"]) == ("2023-07-03", "2024-03-28", 187) == \
+        (ft["test_window"]["start"], ft["test_window"]["end"], ft["result"]["sessions"])
+    first = db.bars.find_one({"symbol": "SPY", "interval": "1d", "session": dt.datetime(2023, 7, 3, tzinfo=dt.timezone.utc)})
+    last = db.bars.find_one({"symbol": "SPY", "interval": "1d", "session": dt.datetime(2024, 3, 28, tzinfo=dt.timezone.utc)})
+    assert abs(bh["total_return"] - (last["c"] / first["c"] - 1)) < 0.02      # price change plus about a year's dividends
+    # the settings came from the grid, scored on the tuning window
+    sel = ft["selection"]
+    assert len(sel["candidates"]) == 9
+    best = max(x["score"] for x in sel["candidates"])
+    assert {"stop_atr": ft["selected_settings"]["stop_atr"], "target_atr": ft["selected_settings"]["target_atr"]} \
+        in [{"stop_atr": x["stop_atr"], "target_atr": x["target_atr"]} for x in sel["candidates"] if x["score"] == best]
+    assert ft["params"]["levels"][2:] == [["stop_atr", ft["selected_settings"]["stop_atr"]],
+                                          ["target_atr", ft["selected_settings"]["target_atr"]]]
+    assert ft["trades"] == ft["result"]["trades"] and {"total_return", "cagr", "sharpe", "max_drawdown"} <= set(ft["result"])
+    assert len(ft["excess_vs_buy_and_hold"]["ci95"]) == 2
+    assert _decimals_ok(ft) and ft["holdout_used"] is None
+    assert db.orders.count_documents({}) == orders_before                     # a test places no order
+
+
+def test_forward_test_selection_cannot_see_bars_after_the_tuning_window(db, world):  # noqa: F811
+    args = dict(strategy="momentum@1", symbol="SPY", test_start="2023-07-03", test_end="2024-03-28", tune_years=3)
+    with _client(db) as c:
+        before, err = _call(c, "forward_test", **IDENT, **args)
+        assert not err, before
+        # rewrite every SPY bar from the first test session on with a steady drift: the future changes ...
+        later = list(db.bars.find({"symbol": "SPY", "interval": "1d",
+                                   "session": {"$gte": dt.datetime(2023, 7, 3, tzinfo=dt.timezone.utc)}}).sort("session", 1))
+        for k, b in enumerate(later):
+            f = 1 + 0.002 * (k + 1)
+            db.bars.update_one({"_id": b["_id"]}, {"$set": {x: b[x] * f for x in ("o", "h", "l", "c")}})
+        after, err = _call(c, "forward_test", **IDENT, **args)
+        assert not err, after
+    assert after["buy_and_hold"]["total_return"] != before["buy_and_hold"]["total_return"]
+    # ... but the tuning scores and the choice are identical
+    assert after["selection"] == before["selection"] and after["selected_settings"] == before["selected_settings"]
+
+
+def test_forward_test_defaults_and_explicit_errors(db, world):  # noqa: F811
+    with _client(db) as c:
+        ft, err = _call(c, "forward_test", **IDENT, strategy="momentum@1", symbol="SPY")
+        assert not err, ft
+        assert ft["test_window"]["end"] == "2025-03-31" and ft["test_window"]["sessions"] == 252
+        assert ft["holdout_used"]["warning"].startswith("this run used prices from the sealed holdout")
+        assert db.holdout_accesses.count_documents({"tool": "forward_test"}) == 1
+        short, err = _call(c, "forward_test", **IDENT, strategy="momentum@1", symbol="SPY", test_start="2023-07-03",
+                           test_end="2023-08-29")                          # exactly the minimum: 41 sessions
+        assert not err and short["test_window"]["sessions"] == 41, short
+        msg, err = _call(c, "forward_test", **IDENT, strategy="momentum@1", symbol="SPY", test_start="2023-07-03",
+                         test_end="2023-08-28")
+        assert err and "has 40 sessions; at least 41 are needed" in msg
+        for bad, needle in ((dict(strategy="nope@9"), "unknown strategy"),
+                            (dict(test_start="2024-01-02", test_end="2024-01-31"), "at least 41 are needed"),
+                            (dict(tune_years=0), "tune_years must be between 1 and 10"),
+                            (dict(test_start="2022-01-03", test_end="2022-12-30", tune_years=5), "history starts"),
+                            (dict(test_end="2030-01-02"), "test_end 2030-01-02 is after that"),
+                            (dict(symbol="ZZZZ"), "not on the watch list"),
+                            (dict(max_position_pct=2), "max_position_pct must be between")):
+            msg, err = _call(c, "forward_test", **IDENT, **{"strategy": "momentum@1", "symbol": "SPY", **bad})
+            assert err and needle in msg, (bad, msg)

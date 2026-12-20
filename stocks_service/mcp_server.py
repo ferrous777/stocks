@@ -55,6 +55,8 @@ Example: {"agent_id": "chatgpt", "model_id": "unknown", "prompt_version": "v1"}
   run_strategy      any algorithm's decision (with reasons) for a ticker at any past close
   backtest          run an algorithm through the production backtester on chosen tickers, dates and
                     sizing/level parameters; returns metrics and comparisons with cash, SPY, QQQ
+  forward_test      tune an algorithm's settings on the years before a test window, then judge them on
+                    that window alone against buying and holding the same ticker over the same dates
   simulate_trade    replay one entry/stop/target plan on real prices, after costs
   estimate_odds     time-to-target and target/stop-first odds for your own levels
   get_price_history daily OHLCV bars
@@ -727,6 +729,31 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
         return await anyio.to_thread.run_sync(lambda: _research(
             "backtest", idn, {"strategy": strategy, **kw}, lambda: mcp_research.backtest(get_db(), strategy, **kw, agent=idn),
             lambda r: {"final_equity": r.get("final_equity"), "trades": (r.get("evaluation") or {}).get("trades")}))
+
+    @mcp.tool(annotations=READ_ONLY)
+    async def forward_test(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, strategy: str,
+                           symbol: str, test_start: str | None = None, test_end: str | None = None,
+                           tune_years: int = 3, initial: float = 100_000.0, risk_per_trade: float = 0.1,
+                           max_position_pct: float = 1.0, allow_short: bool = True) -> dict:
+        """Forward-tested backtest of one algorithm on one watched ticker. The ATR stop/target settings are
+        chosen on the tune_years (1-10, default 3) before the test window, using only that data, then the chosen
+        settings are backtested on the test window alone and compared with buying and holding the same ticker
+        over the same sessions. test_start/test_end are YYYY-MM-DD; by default the test window is the last 252
+        sessions through the ticker's latest bar; it needs at least 41 sessions. One position at a time, sized
+        by max_position_pct of equity (default 1.0) and risk_per_trade (default 0.1), with the production
+        execution, cost, borrow and dividend model. Returns the exact test and tuning windows, the settings
+        selected (and every candidate's tuning score), the benchmark, rounded return and risk metrics for both,
+        the excess over buy and hold with a 95% interval, and the trade count. Places, changes and cancels no
+        orders. Runs that read the sealed holdout carry a warning ("holdout_used")."""
+        idn = ident(agent_id, model_id, prompt_version)
+        kw = dict(symbol=symbol, test_start=test_start, test_end=test_end, tune_years=tune_years, initial=initial,
+                  risk_per_trade=risk_per_trade, max_position_pct=max_position_pct, allow_short=allow_short)
+        import anyio
+        return await anyio.to_thread.run_sync(lambda: _research(
+            "forward_test", idn, {"strategy": strategy, **kw},
+            lambda: mcp_research.forward_test(get_db(), strategy, **kw, agent=idn),
+            lambda r: {"test_window": r.get("test_window"), "selected_settings": r.get("selected_settings"),
+                       "trades": r.get("trades")}))
 
     @mcp.tool(annotations=READ_ONLY)
     def simulate_trade(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, symbol: str, side: str,
