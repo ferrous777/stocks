@@ -145,3 +145,24 @@ def test_equity_and_share_class_treatment_in_recorded_filings():
     assert int(walmart["liabilities_usd"]) == 270837000000 - 96550000000 - 307000000
     visa = rows["V", "0001403161-26-000104", "2026-06-30", "2026-07-29"]
     assert int(visa["common_shares"]) == (1702 + 3 + 1 + 91 + 73) * 1000000
+
+
+def test_visa_credits_only_the_share_source_used(monkeypatch):
+    filed = "2026-07-29"
+    period = "2026-06-30"
+    accession = "0001403161-26-000104"
+
+    def instant(value, end=period, unit="USD"):
+        return {"units": {unit: [dict(end=end, filed=filed, accn=accession, val=value)]}}
+
+    # Arithmetic fixture with Visa's recorded filing identity and Class A equivalents.
+    gaap = {"Assets": instant(100), "Liabilities": instant(60), "StockholdersEquity": instant(40)}
+    facts = {"facts": {"us-gaap": gaap}}
+    monkeypatch.setattr(dow, "_net_income_ttm", lambda doc, day: (10, DAY(filed)))
+    recorded = dow.factors_as_of("V", facts, 1, DAY(filed))
+    assert recorded.market_cap == 1870000000
+    assert accession.replace("-", "") in recorded.supplemental_filing
+    gaap["CommonStockSharesOutstanding"] = instant(1900000000, "2026-07-16", "shares")
+    newer = dow.factors_as_of("V", facts, 1, DAY(filed))
+    assert newer.market_cap == 1900000000
+    assert newer.supplemental_filing is None

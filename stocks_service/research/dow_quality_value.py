@@ -216,12 +216,15 @@ def factors_as_of(symbol: str, document: dict, price: float, cutoff: dt.date, sp
     liabilities = _latest_value(document, ("Liabilities",), ("USD",), cutoff)
     share_rows = _fact_rows(document, ("EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"),
                             ("shares",), cutoff, instant=True)
+    supplemental_filing = None
     if supplement and supplement["liabilities_usd"]:
+        supplemental_filing = supplement["filing_url"]
         liabilities = float(supplement["liabilities_usd"]), asset["filed_date"]
     row = share_rows[-1] if share_rows else None
     if supplement and supplement["common_shares"]:
         share_date = dt.date.fromisoformat(supplement["shares_as_of"])
         if row is None or row["end_date"] <= share_date:
+            supplemental_filing = supplement["filing_url"]
             row = {"val": int(supplement["common_shares"]), "end_date": share_date, "filed_date": asset["filed_date"]}
     if row is None or not 0 <= (cutoff - row["end_date"]).days <= 185:
         return None
@@ -234,7 +237,7 @@ def factors_as_of(symbol: str, document: dict, price: float, cutoff: dt.date, sp
         return None
     return Factors(symbol, price * share_count, income[0], equity[0], assets[0], liabilities[0],
                    max(income[1], equity[1], assets[1], liabilities[1], shares[1]),
-                   supplement["filing_url"] if supplement else None)
+                   supplemental_filing)
 
 
 def _percentiles(values: dict[str, float], *, higher_better: bool) -> dict[str, float]:
