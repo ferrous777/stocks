@@ -7,6 +7,7 @@ for value. SEC facts are eligible only on or after their filing date.
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import json
 import math
@@ -14,6 +15,8 @@ from bisect import bisect_left, bisect_right
 import time
 import urllib.request
 from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
 
 from .series import SymbolSeries
 
@@ -55,6 +58,7 @@ class Factors:
     assets: float
     liabilities: float
     filed_through: dt.date
+    supplemental_filing: str | None = None
 
 
 def members_on(day: dt.date) -> tuple[str, ...]:
@@ -74,7 +78,7 @@ def members_on(day: dt.date) -> tuple[str, ...]:
 
 def _http_json(url: str, user_agent: str, timeout: float = 30.0) -> dict:
     if not user_agent or "@" not in user_agent:
-        raise DataUnavailable("Set STOCKS_SEC_USER_AGENT to an app name and contact email before using SEC data")
+        raise DataUnavailable("Supply sec_contact_email to the MCP backtest or configure STOCKS_SEC_USER_AGENT with an app name and monitored email")
     req = urllib.request.Request(url, headers={"User-Agent": user_agent})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as response:
@@ -192,17 +196,35 @@ def _net_income_ttm(document: dict, cutoff: dt.date) -> tuple[float, dt.date] | 
         fy["filed_date"], prior["filed_date"], current["filed_date"])
 
 
+@cache
+def _filing_supplements() -> dict:
+    path = Path(__file__).with_name("dow_filing_supplements.csv")
+    with path.open(newline="", encoding="utf-8") as source:
+        return {(r["symbol"], r["accession"], r["period_end"], r["filed"]): r for r in csv.DictReader(source)}
+
+
 def factors_as_of(symbol: str, document: dict, price: float, cutoff: dt.date, splits=()) -> Factors | None:
     income = _net_income_ttm(document, cutoff)
     equity = _latest_value(document, ("StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"),
                            ("USD",), cutoff)
-    assets = _latest_value(document, ("Assets",), ("USD",), cutoff)
+    asset_rows = _fact_rows(document, ("Assets",), ("USD",), cutoff, instant=True)
+    if not asset_rows or (cutoff - asset_rows[-1]["end_date"]).days > 185:
+        return None
+    asset = asset_rows[-1]
+    assets = float(asset["val"]), asset["filed_date"]
+    supplement = _filing_supplements().get((symbol, asset.get("accn"), asset["end"], asset["filed"]))
     liabilities = _latest_value(document, ("Liabilities",), ("USD",), cutoff)
     share_rows = _fact_rows(document, ("EntityCommonStockSharesOutstanding", "CommonStockSharesOutstanding"),
                             ("shares",), cutoff, instant=True)
-    if not share_rows or (cutoff - share_rows[-1]["end_date"]).days > 185:
+    if supplement and supplement["liabilities_usd"]:
+        liabilities = float(supplement["liabilities_usd"]), asset["filed_date"]
+    row = share_rows[-1] if share_rows else None
+    if supplement and supplement["common_shares"]:
+        share_date = dt.date.fromisoformat(supplement["shares_as_of"])
+        if row is None or row["end_date"] <= share_date:
+            row = {"val": int(supplement["common_shares"]), "end_date": share_date, "filed_date": asset["filed_date"]}
+    if row is None or not 0 <= (cutoff - row["end_date"]).days <= 185:
         return None
-    row = share_rows[-1]
     shares = (float(row["val"]) * math.prod(split.ratio for split in splits
               if row["end_date"] < split.ex_date <= cutoff), row["filed_date"])
     if not all((income, equity, assets, liabilities, shares)):
@@ -211,7 +233,8 @@ def factors_as_of(symbol: str, document: dict, price: float, cutoff: dt.date, sp
     if price <= 0 or share_count <= 0 or assets[0] <= 0:
         return None
     return Factors(symbol, price * share_count, income[0], equity[0], assets[0], liabilities[0],
-                   max(income[1], equity[1], assets[1], liabilities[1], shares[1]))
+                   max(income[1], equity[1], assets[1], liabilities[1], shares[1]),
+                   supplement["filing_url"] if supplement else None)
 
 
 def _percentiles(values: dict[str, float], *, higher_better: bool) -> dict[str, float]:
@@ -241,7 +264,7 @@ def rank(factors: list[Factors]) -> list[dict]:
         value = (value_earnings[f.symbol] + value_book[f.symbol]) / 2
         out.append({"symbol": f.symbol, "market_cap": f.market_cap, "roe": roe[f.symbol] if f.equity > 0 else None,
                     "liabilities_to_assets": debt_ratio[f.symbol], "earnings_yield": earnings_yield[f.symbol],
-                    "book_to_market": book_to_market[f.symbol], "quality_score": quality,
+                    "book_to_market": book_to_market[f.symbol], "supplemental_filing": f.supplemental_filing, "quality_score": quality,
                     "value_score": value, "score": (quality + value) / 2})
     return sorted(out, key=lambda x: (-x["score"], -x["market_cap"], x["symbol"]))
 

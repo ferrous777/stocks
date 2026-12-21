@@ -12,7 +12,7 @@ so this is an explicitly disclosed approximation.
 
 Before running it:
 
-1. Set `STOCKS_SEC_USER_AGENT` to an application name and a monitored contact email, per SEC fair-access guidance.
+1. For SEC filing requests, configure `STOCKS_SEC_USER_AGENT` with an app name and monitored email, or pass `sec_contact_email` to this MCP call. A configured server identity takes precedence. The per-call address is sent to the SEC on cache misses and is omitted from the research audit record.
 2. Load daily price history and corporate actions for all Dow members used in the requested window, plus SPY and ^IRX.
 3. Call `backtest_dow_quality_value` with `start`, `end` and optional `initial` capital.
 
@@ -25,6 +25,12 @@ with dated changes from S&P's [February 2024](https://press.spglobal.com/2024-02
 [November 2024](https://press.spglobal.com/2024-11-01-NVIDIA-and-Sherwin-Williams-Set-to-Join-Dow-Jones-Industrial-Average-Vistra-to-Join-Dow-Jones-Utility-Average),
 and [June 2026](https://press.spglobal.com/2026-06-23-Alphabet-Set-to-Join-and-Honeywell-International-to-Remain-in-Dow-Jones-Industrial-Average)
 announcements. Filing facts come from the [SEC EDGAR APIs](https://www.sec.gov/search-filings/edgar-application-programming-interfaces).
+
+### Filing-specific inputs
+
+The bundled `stocks_service/research/dow_filing_supplements.csv` covers 49 public filings for 12 issuers needed by the December 2025 to November 2026 replay. Each row gives the filing URL, accession, balance-sheet date, public filing date and components. A row is eligible only for the exact issuer, accession, period and filing date selected from point-in-time SEC assets. A new or amended filing needs its own data if standard SEC facts are insufficient.
+
+For companies without a consolidated liabilities tag, the recorded amount reconciles the published balance sheet. It excludes permanent equity (including noncontrolling interests where reported) and separately presented redeemable equity. Nike common shares are the sum of both classes on the filing cover. Visa common shares are its reported Class A equivalents across common classes, excluding preferred stock. The backtest applies splits from the observation date to the ranking date. Supplemental filing URLs appear on the applicable returned holdings.
 
 ## Overview
 The backtesting system allows you to test trading strategies against historical market data and compare their performance against a buy-and-hold strategy.
