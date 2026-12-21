@@ -129,6 +129,12 @@ Your job is the part the numbers cannot see: match the ratings against news, rum
 macro events and the overall market, and tell the user where they agree and where they disagree."""
 
 
+SecContactEmail = Annotated[str, Field(
+    max_length=254,
+    pattern=r"^[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*@"
+            r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$",
+    description="Monitored email sent to the SEC on filing requests when the server has no configured contact.",
+)]
 AgentId = Annotated[str, Field(description='Stable name of the calling client or agent, e.g. "chatgpt".')]
 ModelId = Annotated[str, Field(description='Exact model identifier if your runtime metadata provides it; '
                                            'otherwise "unknown". Never guess or infer it from the agent name.')]
@@ -735,22 +741,26 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
     @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True,
                                           openWorldHint=True))
     async def backtest_dow_quality_value(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion,
-                                         start: str, end: str, initial: float = 100_000.0) -> dict:
+                                         start: str, end: str, initial: float = 100_000.0,
+                                         sec_contact_email: SecContactEmail | None = None) -> dict:
         """Backtest a quarterly Dow 30 quality/value portfolio against SPY over the same dates.
 
         Uses SEC XBRL facts only after their filing dates and a dated Dow membership history. The
         equal-weight percentile composite is an explicit approximation of the source strategy's
         qualitative description; it is not represented as QuanterLab's undisclosed exact formula.
-        Requires STOCKS_SEC_USER_AGENT and stored price bars for all historical members. Missing
+        Supply sec_contact_email if STOCKS_SEC_USER_AGENT is unset. Stored price bars are required. Missing
         point-in-time facts or price coverage causes a clear error. Research only; no orders are placed."""
         idn = ident(agent_id, model_id, prompt_version)
         args = {"start": start, "end": end, "initial": initial}
+        user_agent = get_settings().sec_user_agent.strip()
+        if not user_agent and sec_contact_email:
+            user_agent = f"Stocks MCP {sec_contact_email}"
         import anyio
         return await anyio.to_thread.run_sync(lambda: _research(
             "backtest_dow_quality_value", idn, args,
             lambda: mcp_research.backtest_dow_quality_value(get_db(), start=start, end=end,
                                                             initial=initial, agent=idn,
-                                                            user_agent=get_settings().sec_user_agent),
+                                                            user_agent=user_agent),
             lambda r: {"final_equity": r.get("final_equity"), "rebalances": len(r.get("rebalances", []))}))
 
     @mcp.tool(annotations=READ_ONLY)

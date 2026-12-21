@@ -77,3 +77,92 @@ def test_dow_portfolio_through_mcp(db, monkeypatch):
         assert failed and "missing execution close" in error
     assert db.agent_decisions.count_documents({"tool": "backtest_dow_quality_value"}) == 2
     assert db.orders.count_documents({}) == 0
+
+
+def test_sec_contact_through_mcp(db, monkeypatch):
+    from stocks_service import mcp_research
+    from .test_mcp import _client, _call, IDENT
+
+    seen = []
+
+    def observe(db, *, user_agent, **kwargs):
+        seen.append(user_agent)
+        if not user_agent:
+            # Same validation as an uncached SEC request, before any network access.
+            dow._http_json(dow.SEC_TICKERS_URL, user_agent)
+        return {"rebalances": []}
+
+    monkeypatch.setattr(mcp_research, "backtest_dow_quality_value", observe)
+    tool = "backtest_dow_quality_value"
+    args = dict(**IDENT, start="2025-12-01", end="2026-11-30")
+    with _client(db) as client:
+        settings = client.app.state.settings
+        settings.sec_user_agent = ""
+        error, failed = _call(client, tool, **args)
+        assert failed and "sec_contact_email" in error
+        _, failed = _call(client, tool, **args, sec_contact_email="research+stocks@example.org")
+        assert not failed and seen[-1] == "Stocks MCP research+stocks@example.org"
+        for invalid in ("missing-domain", "a@b.org\r\nOther: injected"):
+            _, failed = _call(client, tool, **args, sec_contact_email=invalid)
+            assert failed
+        assert len(seen) == 2
+        settings.sec_user_agent = "Configured Stocks operator@example.org"
+        for supplied in ({}, {"sec_contact_email": "research+stocks@example.org"}):
+            _, failed = _call(client, tool, **args, **supplied)
+            assert not failed and seen[-1] == settings.sec_user_agent
+    records = list(db.agent_decisions.find({"tool": tool}))
+    assert len(records) == 4
+    assert "research+stocks@example.org" not in str(records)
+
+
+def test_nike_supplement_requires_the_same_eligible_filing():
+    # Nike's quarter ended August 31, 2025. Its October 1 filing reports two common classes.
+    accession = "0000320187-25-000097"
+    period = "2025-08-31"
+    filed = "2025-10-01"
+
+    def instant(value):
+        return {"units": {"USD": [dict(end=period, filed=filed, accn=accession, val=value)]}}
+
+    # Exercise the balance-sheet and share inputs independently of the earnings calculation.
+    gaap = {"Assets": instant(37334000000), "StockholdersEquity": instant(13468000000)}
+    from unittest.mock import patch
+    with patch.object(dow, "_net_income_ttm", return_value=(2895000000, DAY(filed))):
+        facts = {"facts": {"us-gaap": gaap}}
+        assert dow.factors_as_of("NKE", facts, 1, DAY("2025-09-30")) is None
+        factors = dow.factors_as_of("NKE", facts, 1, DAY(filed))
+        assert factors.market_cap == 288887752 + 1189313611
+        assert factors.liabilities == 23866000000
+        assert factors.filed_through == DAY(filed)
+        assert accession.replace("-", "") in factors.supplemental_filing
+        gaap["Assets"]["units"]["USD"][0]["accn"] = "different-filing"
+        assert dow.factors_as_of("NKE", facts, 1, DAY(filed)) is None
+
+
+def test_equity_and_share_class_treatment_in_recorded_filings():
+    rows = dow._filing_supplements()
+    walmart = rows["WMT", "0000104169-25-000137", "2025-07-31", "2025-08-29"]
+    assert int(walmart["liabilities_usd"]) == 270837000000 - 96550000000 - 307000000
+    visa = rows["V", "0001403161-26-000104", "2026-06-30", "2026-07-29"]
+    assert int(visa["common_shares"]) == (1702 + 3 + 1 + 91 + 73) * 1000000
+
+
+def test_visa_credits_only_the_share_source_used(monkeypatch):
+    filed = "2026-07-29"
+    period = "2026-06-30"
+    accession = "0001403161-26-000104"
+
+    def instant(value, end=period, unit="USD"):
+        return {"units": {unit: [dict(end=end, filed=filed, accn=accession, val=value)]}}
+
+    # Arithmetic fixture with Visa's recorded filing identity and Class A equivalents.
+    gaap = {"Assets": instant(100), "Liabilities": instant(60), "StockholdersEquity": instant(40)}
+    facts = {"facts": {"us-gaap": gaap}}
+    monkeypatch.setattr(dow, "_net_income_ttm", lambda doc, day: (10, DAY(filed)))
+    recorded = dow.factors_as_of("V", facts, 1, DAY(filed))
+    assert recorded.market_cap == 1870000000
+    assert accession.replace("-", "") in recorded.supplemental_filing
+    gaap["CommonStockSharesOutstanding"] = instant(1900000000, "2026-07-16", "shares")
+    newer = dow.factors_as_of("V", facts, 1, DAY(filed))
+    assert newer.market_cap == 1900000000
+    assert newer.supplemental_filing is None
