@@ -11,6 +11,7 @@ from pymongo.errors import DuplicateKeyError
 from pydantic import BaseModel, Field
 
 from .. import ingestion
+from ..accounts.schemas import UnclassifiedCash
 from ..ingestion import load_splits
 from ..models import GROUP_PATTERN, SYMBOL_PATTERN, GroupIn, SymbolIn, SymbolPatch
 from ..price_basis import to_split_adjusted
@@ -400,12 +401,15 @@ class SnapshotIn(BaseModel):
     available_to_withdraw: float | None = Field(default=None, description="cash available to withdraw as reported "
                                                 "(e.g. Plaid balances.available); stored separately, not used as cash")
     positions: list[SnapshotPosition] = Field(default_factory=list)
+    unclassified_cash: list[UnclassifiedCash] = Field(default_factory=list,
+        description="Source-labelled cash/currency rows without verified CORE identity; evidence only, never buying power")
     opening: bool = Field(default=False, description="treat as the opening balance (only for an account with no history)")
 
     def service_kwargs(self) -> dict:
         return {"as_of": self.as_of, "cash": self.cash, "opening": self.opening, "retrieved_at": self.retrieved_at,
                 "source": self.source, "cash_as_of": self.cash_as_of, "available_to_withdraw": self.available_to_withdraw,
-                "positions": [p.model_dump(exclude_none=True) for p in self.positions]}
+                "positions": [p.model_dump(exclude_none=True) for p in self.positions],
+                "unclassified_cash": [p.model_dump(exclude_none=True) for p in self.unclassified_cash]}
 
 
 class ExecutionIn(BaseModel):

@@ -22,6 +22,7 @@ from pymongo.database import Database
 
 from . import ingestion, sessions
 from .models import SYMBOL_PATTERN, AssetClass
+from .accounts.schemas import BrokerExecution, UnclassifiedCash
 
 UTC = dt.timezone.utc
 CONFIRM_TTL = dt.timedelta(minutes=15)
@@ -290,7 +291,8 @@ def _clean_positions(positions: list[dict]) -> list[dict]:
 def apply_holdings(db: Database, account_id: str, *, positions: list[dict], now: dt.datetime,
                    as_of: str | None = None, cash: float | None = None, account_name: str | None = None,
                    retrieved_at: str | None = None, source: str | None = None, cash_as_of: str | None = None,
-                   available_to_withdraw: float | None = None) -> dict:
+                   available_to_withdraw: float | None = None,
+                   unclassified_cash: list[dict] | None = None) -> dict:
     """Validate, then store a real account's holdings (creating the account when ``account_name`` is given).
     Unknown values stay unknown: cash None is not zero, a missing institution timestamp is not invented."""
     import re
@@ -303,6 +305,10 @@ def apply_holdings(db: Database, account_id: str, *, positions: list[dict], now:
     cash = _num("cash", cash)
     atw = _num("available_to_withdraw", available_to_withdraw)
     pos = _clean_positions(positions)
+    observations = [UnclassifiedCash.model_validate(p).model_dump(mode="json", exclude_none=True)
+                    for p in (unclassified_cash or [])]
+    if len({p["security_id"] for p in observations}) != len(observations):
+        raise OpError("each unclassified cash security_id may appear once per snapshot")
     if len({p["symbol"] for p in pos}) != len(pos):
         raise OpError("each symbol may appear once (add up the lots)")
     acc = db.accounts.find_one({"_id": account_id})
@@ -319,13 +325,13 @@ def apply_holdings(db: Database, account_id: str, *, positions: list[dict], now:
     try:
         res = service.upload_snapshot(db, account_id, as_of=inst, cash=cash, positions=pos, opening=False, now=now,
                                       retrieved_at=retrieved, source=source, available_to_withdraw=atw,
-                                      cash_as_of=_opt_time(cash_as_of))
+                                      cash_as_of=_opt_time(cash_as_of), unclassified_cash=observations)
     except service.AccountError as e:
         raise OpError(str(e))
     watched = {s_["_id"] for s_ in db.symbols.find({"enabled": {"$ne": False}}, {"_id": 1})}
     unwatched = sorted({p["symbol"] for p in pos} - watched)
     snap = res["snapshot"]
-    br = lambda st: [{"symbol": "cash" if b["symbol"] == "$CASH" else b["symbol"], "expected": b["expected"],  # noqa: E731
+    br = lambda st: [{"id": str(b["_id"]), "symbol": "cash" if b["symbol"] == "$CASH" else b["symbol"], "expected": b["expected"],  # noqa: E731
                       "reported": b["reported"], "diff": b["diff"], **({"reason": b["reason"]} if b.get("reason") else {})}
                      for b in res["breaks"] if b["status"] == st]
     return {"account_id": account_id, "snapshot_id": str(snap["_id"]), "opening_balance": snap["opening"],
@@ -334,6 +340,29 @@ def apply_holdings(db: Database, account_id: str, *, positions: list[dict], now:
             "open_breaks": br("open"), "pending_breaks": br("pending"),
             "not_on_watch_list": unwatched,
             "holdings": jsonable(service.holdings(db, account_id, now))}
+
+
+def import_broker_executions(db: Database, account_id: str, executions: list[dict], *, now: dt.datetime) -> dict:
+    """Record confirmed broker fills, with exact required IDs, fees and timezone-aware times.
+
+    No order is sent. Reuse the transactional ledger importer and reject ID conflicts. Snapshots,
+    notices, distributions and vesting rows without complete fill details are not executions.
+    """
+    from .accounts import service
+    acc = service.get_account(db, account_id)
+    if acc.get("kind") == "paper":
+        raise OpError("paper accounts only get fills from the simulator")
+    if not 1 <= len(executions) <= 500:
+        raise OpError("supply between 1 and 500 confirmed broker executions")
+    items = []
+    for item in executions:
+        x = BrokerExecution.model_validate(item).model_dump()
+        x["symbol"] = normalize_symbol(x["symbol"])
+        if x["ts"] > now:
+            raise OpError("broker execution ts cannot be in the future")
+        items.append(x)
+    result = service.add_executions(db, account_id, items, now=now)
+    return {**result, "account_id": account_id, "holdings": jsonable(service.holdings(db, account_id, now))}
 
 
 # --- predictions -------------------------------------------------------------------------------

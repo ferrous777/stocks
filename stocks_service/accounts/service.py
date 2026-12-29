@@ -34,6 +34,7 @@ from pymongo.errors import DuplicateKeyError
 
 from ..ingestion import load_splits
 from .ledger import CASH, QTY_TOL, Execution, LedgerEvent, LedgerState, reconcile, split_time, state_as_of
+from .schemas import UnclassifiedCash
 
 UTC = dt.timezone.utc
 
@@ -182,13 +183,18 @@ def _reconcile_snapshot(db: Database, snap: dict, now: dt.datetime, session, res
 def upload_snapshot(db: Database, account_id: str, *, as_of: dt.datetime | None, cash: float | None,
                     positions: list[dict], opening: bool, now: dt.datetime, retrieved_at: dt.datetime | None = None,
                     source: str | None = None, cash_as_of: dt.datetime | None = None,
-                    available_to_withdraw: float | None = None) -> dict:
+                    available_to_withdraw: float | None = None,
+                    unclassified_cash: list[dict] | None = None) -> dict:
     """Store a broker snapshot. ``as_of`` is the institution's timestamp (None when unknown);
     ``retrieved_at`` when it was pulled from the source (default: now). ``cash`` None = unknown core
     cash (never zero). ``available_to_withdraw`` is stored as reported, with its meaning; it is not cash."""
     retrieved = _utc(retrieved_at) if retrieved_at is not None else now
     inst = _utc(as_of) if as_of is not None else None
     effective = inst or retrieved
+    observations = [UnclassifiedCash.model_validate(p).model_dump(mode="json", exclude_none=True)
+                    for p in (unclassified_cash or [])]
+    if len({p["security_id"] for p in observations}) != len(observations):
+        raise AccountError("each unclassified cash security_id may appear once per snapshot")
     if cash is not None:
         _finite("cash", cash)
     if available_to_withdraw is not None:
@@ -220,7 +226,7 @@ def upload_snapshot(db: Database, account_id: str, *, as_of: dt.datetime | None,
                     "amount": available_to_withdraw, "source": source,
                     "meaning": "cash available to withdraw as reported by the source; not core cash, settled cash "
                                "or buying power"},
-                "positions": positions, "opening": is_opening}
+                "positions": positions, "unclassified_cash": observations, "opening": is_opening}
         db.portfolio_snapshots.insert_one(snap, session=session)
         ref = str(snap["_id"])
         if is_opening:
@@ -295,6 +301,12 @@ def add_executions(db: Database, account_id: str, items: list[dict], *, now: dt.
                 legacy and db.executions.find_one({"account_id": account_id, "exec_id": legacy, "fees": doc["fees"]},
                                                   session=session))
             if dup:
+                fields = ("symbol", "side", "qty", "price", "fees")
+                # BSON dates retain milliseconds, so exact replays must compare at stored precision.
+                stored_ts = ts.replace(microsecond=ts.microsecond // 1000 * 1000)
+                if any(dup.get(k, 0.0) != doc[k] for k in fields) or _from_db(dup["ts"]) != stored_ts:
+                    raise AccountError(f"execution {doc['exec_id']} already exists with different fill details; "
+                                       "review the broker correction instead of overwriting history")
                 out["duplicates"] += 1
                 continue
             db.executions.insert_one(doc, session=session)
@@ -364,6 +376,44 @@ def resolve_break(db: Database, break_id: str, *, kind: str, note: str, now: dt.
 
 # --- read models -------------------------------------------------------------------------
 
+def reconciliation_status(db: Database, account_id: str, snapshot: dict | None) -> dict:
+    """Compare at the source cutoff, never against fills that happened after the snapshot.
+
+    Quantity/cash breaks are historical ledger records. Basis differences are read-only diagnostics:
+    an aggregate broker basis is not permission to invent a lot adjustment or a transaction.
+    """
+    if snapshot is None:
+        return {"complete": False, "missing": ["broker snapshot"], "basis_differences": []}
+    state = ledger_state(db, account_id, _from_db(snapshot["as_of"]))
+    differences, missing = [], []
+    for p in snapshot["positions"]:
+        if abs(p["qty"]) <= QTY_TOL:
+            continue
+        if p.get("avg_cost") is None:
+            missing.append(f"reported cost basis for {p['symbol']}")
+            continue
+        held = state.open_positions().get(p["symbol"])
+        expected = held.basis if held else 0.0
+        reported = p["qty"] * p["avg_cost"]
+        if abs(expected - reported) > 0.005:
+            differences.append({"symbol": p["symbol"], "ledger_cost_basis": expected,
+                                "reported_cost_basis": reported, "diff": reported - expected})
+    breaks = db.reconciliation_breaks.count_documents(
+        {"account_id": account_id, "status": {"$in": list(UNRESOLVED)}})
+    if breaks:
+        missing.append("unresolved quantity or cash differences (including pending feed updates)")
+    if differences:
+        missing.append("cost basis reconciliation")
+    if _snapshot_cash(snapshot) is None:
+        missing.append("identified CORE cash")
+    if snapshot.get("unclassified_cash"):
+        missing.append("cash classification")
+    return {"complete": not missing, "snapshot_id": str(snapshot["_id"]), "as_of": snapshot["as_of"],
+            "time_basis": snapshot.get("time_basis", "institution"), "missing": missing,
+            "basis_differences": differences,
+            "scope": "ledger versus broker snapshot at its effective cutoff; not lot-level or buying-power verification"}
+
+
 def _last_close(db: Database, symbol: str, now: dt.datetime) -> tuple[float, dt.date] | None:
     """Latest raw close, restated for splits effective by ``now`` (the ledger applies a split at the
     ex-date open, possibly before the first post-split close is stored)."""
@@ -395,7 +445,7 @@ def holdings(db: Database, account_id: str, now: dt.datetime) -> dict:
     closed = [{"symbol": s, "realized": h.realized, "fees": h.fees} for s, h in sorted(st.holdings.items())
               if abs(h.qty) <= QTY_TOL and (h.realized or h.fees)]
     unmarked = [r["symbol"] for r in rows if r["mark"] is None]
-    latest = db.portfolio_snapshots.find_one({"account_id": account_id}, sort=[("as_of", -1)])
+    latest = db.portfolio_snapshots.find_one({"account_id": account_id}, sort=[("as_of", -1), ("_id", -1)])
     open_breaks = db.reconciliation_breaks.count_documents({"account_id": account_id, "status": "open"})
     pending_breaks = db.reconciliation_breaks.count_documents({"account_id": account_id, "status": "pending"})
     # Cash: known from the ledger only once some snapshot reported it, and current only if the latest
@@ -421,6 +471,10 @@ def holdings(db: Database, account_id: str, now: dt.datetime) -> dict:
         "account_id": account_id, "as_of": now, "cash": cash, "cash_status": cash_status,
         "last_reported_cash": last_reported, "available_to_withdraw": atw,
         "positions": rows, "closed": closed,
+        "positions_basis": "transaction ledger; see reported_snapshot for broker observations",
+        "reported_snapshot": None if latest is None else {
+            "id": str(latest["_id"]), **{k: v for k, v in latest.items() if k != "_id"}},
+        "reconciliation": reconciliation_status(db, account_id, latest),
         "long_market_value": long_mv, "short_market_value": short_mv, "positions_value": positions_value,
         "equity": cash + positions_value if cash is not None and positions_value is not None else None,
         "valuation": {"complete": not missing, "missing": missing},
