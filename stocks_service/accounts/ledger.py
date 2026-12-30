@@ -33,6 +33,7 @@ class LedgerEvent:
     cost_basis: float = 0.0  # total cost of shares added (qty * price paid; negative for shorts). Shares
                              # removed leave at the current average cost, so it is ignored for them.
     amount: float = 0.0     # cash change when symbol is None
+    cash_balance: float | None = None  # absolute first-known cash, unaffected by earlier backfills
 
 
 @dataclass(frozen=True)
@@ -111,7 +112,8 @@ def state_as_of(as_of: dt.datetime, events: list[LedgerEvent], executions: list[
         if e.ts <= as_of:
             # Opening balances precede fills at the same instant; break resolutions are computed from a
             # snapshot state that already includes same-time fills, so they replay after them.
-            items.append((e.ts, 1 if e.kind == "opening_balance" else 3, e))
+            priority = 1 if e.kind == "opening_balance" else 3 if e.kind == "cash_baseline" else 4
+            items.append((e.ts, priority, e))
     for x in executions:
         if x.ts <= as_of:
             items.append((x.ts, 2, x))
@@ -128,9 +130,12 @@ def state_as_of(as_of: dt.datetime, events: list[LedgerEvent], executions: list[
             h = st.holdings.get(sym)
             if h:
                 h.qty *= ratio
-        elif kind in (1, 3):
+        elif kind in (1, 3, 4):
             if it.symbol is None:
-                st.cash += it.amount
+                if it.cash_balance is not None:
+                    st.cash = it.cash_balance
+                else:
+                    st.cash += it.amount
             else:
                 h = st.holdings.setdefault(it.symbol, Holding())
                 reducing = abs(h.qty) > QTY_TOL and (h.qty > 0) != (it.qty > 0)

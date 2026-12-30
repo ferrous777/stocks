@@ -3,7 +3,8 @@
 Streamable HTTP (stateless, JSON responses) with the official ``mcp`` SDK. Authentication is a
 bearer token equal to one of the service's API keys. Every tool requires ``agent_id``, ``model_id``
 and ``prompt_version``; every call is logged to ``agent_decisions`` (what was asked, what the agent
-saw, what it did). The tools can only act on **paper** accounts; real accounts are refused.
+saw, what it did). Trading tools act only on **paper** accounts. Real-account tools import
+broker observations and confirmed historical fills; they never place real orders.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 
 from . import mcp_research
+from .accounts.schemas import BrokerExecution, UnclassifiedCash
 
 # MCP tool hints (clients decide from these whether to ask the user before a call). Reads change nothing; the
 # only destructive tools are removing a ticker from the watch list and cancelling a paper order. Every tool
@@ -89,6 +91,13 @@ when seeing the chart or table would help.
                     account_name to create a new account). Later uploads are compared with the records:
                     differences are flagged for the user, never treated as trades; ones explained by
                     very recent fills are "pending" (feed delay). Report the result to the user.
+                    Preserve unverified cash/currency rows in unclassified_cash, not positions or cash.
+                    get_account keeps reported_snapshot separate from ledger positions; an accepted
+                    snapshot is NOT proof of reconciliation. Check reconciliation.complete and missing.
+  get_reconciliation Read an exact snapshot and its breaks using the returned snapshot_id.
+  import_broker_executions Record confirmed broker fills with IDs, known fees and timezone-aware
+                    execution timestamps. Never submit inferred trades or incomplete notices. Identical
+                    records deduplicate; conflicting IDs are refused. This sends no real orders.
 
 4. WATCH LIST
   add_to_watchlist   applied immediately, no confirmation: checks the ticker at the price source,
@@ -584,7 +593,8 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
     def upload_holdings(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion, account_id: str,
                         positions: list[Holding], ctx: Context, as_of: str | None = None, cash: float | None = None,
                         retrieved_at: str | None = None, source: str | None = None, cash_as_of: str | None = None,
-                        available_to_withdraw: float | None = None, account_name: str | None = None) -> dict:
+                        available_to_withdraw: float | None = None, account_name: str | None = None,
+                        unclassified_cash: list[UnclassifiedCash] | None = None) -> dict:
         """Upload a real brokerage account's current holdings (e.g. Fidelity, directly or via Plaid). Applied
         immediately, no confirmation. Send only what the source actually says; unknown fields are omitted, never
         estimated:
@@ -596,6 +606,12 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
         - cash: the CORE cash position only if the source identifies it; otherwise omit (unknown is never zero).
           Plaid's balances.available is NOT core cash and balances.current is total account value, not cash.
         - available_to_withdraw: Plaid balances.available (stored separately with that meaning).
+        - unclassified_cash: preserve source-labelled cash/currency holdings whose CORE identity is unknown.
+          Evidence only: never counted as cash, a security position, equity or buying power. Do not use it for
+          securities missing basis. Include every supported security in positions; an upload with these
+          observations remains incomplete for reconciliation until classification is verified.
+          Older clients may send Plaid CUR:ISO currency rows in positions with institution_value and no
+          avg_cost; these are separated into observations, never promoted to CORE cash or securities.
         - account_name: needed only to create a new account.
         The first upload is the opening balance. Later uploads are reconciled with the records: differences are
         flagged as breaks to explain (never trades); a difference explained by fills recorded in the last few
@@ -605,7 +621,8 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
         pos = [p.model_dump(exclude_none=True) for p in positions]
         args = {"account_id": account_id, "as_of": as_of, "cash": cash, "positions": pos, "retrieved_at": retrieved_at,
                 "source": source, "cash_as_of": cash_as_of, "available_to_withdraw": available_to_withdraw,
-                "account_name": account_name}
+                "account_name": account_name,
+                "unclassified_cash": [p.model_dump(mode="json", exclude_none=True) for p in (unclassified_cash or [])]}
 
         def run():
             res = mcp_ops.apply_holdings(get_db(), account_id, now=_now(), **{k: v for k, v in args.items()
@@ -616,6 +633,58 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
                                  "pending_breaks": len(res["pending_breaks"])}
 
         return audited("upload_holdings", idn, args, run)
+
+    @mcp.tool(annotations=READ_ONLY)
+    def get_reconciliation(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion,
+                           account_id: str, ctx: Context, snapshot_id: str | None = None) -> dict:
+        """Read a real account's reported snapshot and its reconciliation breaks (including pending/resolved).
+        Defaults to latest effective snapshot; supply the upload's snapshot_id for exact readback. Broker
+        positions and basis remain separate from the ledger. Complete does not verify tax lots or buying power.
+        No snapshot changes trades or silently resolves differences."""
+        from bson import ObjectId
+        from .accounts import service
+        idn = ident(agent_id, model_id, prompt_version)
+
+        def run():
+            db = get_db()
+            acc = account(db, account_id)
+            if acc.get("kind") == "paper":
+                raise ValueError("broker reconciliation is for real accounts only")
+            q = {"account_id": account_id}
+            if snapshot_id is not None:
+                q["_id"] = ObjectId(snapshot_id)
+            snap = db.portfolio_snapshots.find_one(q, sort=[("as_of", -1), ("_id", -1)])
+            if snap is None and snapshot_id is not None:
+                raise ValueError("snapshot not found in this account")
+            breaks = [] if snap is None else list(db.reconciliation_breaks.find(
+                {"account_id": account_id, "snapshot_id": snap["_id"]}).sort("symbol", 1))
+            res = _clean({"account_id": account_id, "reported_snapshot": snap, "breaks": breaks,
+                          "reconciliation": service.reconciliation_status(db, account_id, snap),
+                          "links": account_links(ctx, acc)})
+            return res, {"snapshot_id": str(snap["_id"]) if snap else None}
+
+        return audited("get_reconciliation", idn, {"account_id": account_id, "snapshot_id": snapshot_id}, run)
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False,
+                                         idempotentHint=True, openWorldHint=False))
+    def import_broker_executions(agent_id: AgentId, model_id: ModelId, prompt_version: PromptVersion,
+                                 account_id: str, executions: list[BrokerExecution], ctx: Context) -> dict:
+        """Import CONFIRMED historical broker fills into an existing REAL account. This never sends an order.
+        Requires broker exec_id, symbol, buy/sell/short/cover, quantity, price, known fees, actual timestamp with
+        timezone and source. Do not invent these from holdings differences, notice prices, vesting or dividends.
+        Identical IDs replay safely; changed fill details under an existing ID fail without overwriting history.
+        Fills at/before the opening snapshot are refused (already included). Importing rechecks later snapshots;
+        a reinvestment's distribution or other non-trade cash event must be reconciled separately, never invented.
+        Applied immediately and audited; paper accounts are refused. Read back reconciliation before declaring sync."""
+        idn = ident(agent_id, model_id, prompt_version)
+        args = {"account_id": account_id, "executions": [x.model_dump() for x in executions]}
+
+        def run():
+            res = mcp_ops.import_broker_executions(get_db(), now=_now(), **args)
+            res["links"] = {"account": url(ctx, L.account(account_id, "real"))}
+            return _clean(res), {k: res[k] for k in ("inserted", "duplicates", "reconciled_snapshots")}
+
+        return audited("import_broker_executions", idn, args, run)
 
     # --- paper orders ----------------------------------------------------------------------------
 

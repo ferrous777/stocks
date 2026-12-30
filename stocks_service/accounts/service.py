@@ -34,6 +34,7 @@ from pymongo.errors import DuplicateKeyError
 
 from ..ingestion import load_splits
 from .ledger import CASH, QTY_TOL, Execution, LedgerEvent, LedgerState, reconcile, split_time, state_as_of
+from .schemas import UnclassifiedCash
 
 UTC = dt.timezone.utc
 
@@ -69,8 +70,9 @@ def _reconcile_after(db: Database, account_id: str, ts: dt.datetime, now: dt.dat
     """Re-reconcile every non-opening snapshot at or after ``ts`` (history before them changed)."""
     n = 0
     for snap in db.portfolio_snapshots.find({"account_id": account_id, "opening": False, "as_of": {"$gte": ts}},
-                                            session=session):
-        _reconcile_snapshot(db, snap, now, session, resolved_by=resolved_by)
+                                            session=session).sort([("as_of", 1), ("_id", 1)]):
+        breaks = _reconcile_snapshot(db, snap, now, session, resolved_by=resolved_by)
+        _resolve_caught_up(db, snap, breaks, now, session)
         n += 1
     return n
 
@@ -98,9 +100,22 @@ def create_account(db: Database, *, account_id: str, name: str, now: dt.datetime
 # --- history -----------------------------------------------------------------------------
 
 def _history(db: Database, account_id: str, session=None):
-    events = [LedgerEvent(_from_db(e["ts"]), e["kind"], e.get("symbol"), e.get("qty", 0.0), e.get("cost_basis", 0.0),
-                          e.get("amount", 0.0))
-              for e in db.ledger_events.find({"account_id": account_id}, session=session)]
+    events = []
+    for e in db.ledger_events.find({"account_id": account_id}, session=session):
+        balance = None
+        if e["kind"] == "cash_baseline":
+            balance = e.get("cash_balance")
+            if balance is None:
+                # Older baselines stored a derived delta. Recover the absolute observation from
+                # their immutable source snapshot rather than changing historical records.
+                ref = e.get("ref", "").removesuffix(f":{CASH}")
+                snap = (db.portfolio_snapshots.find_one({"_id": ObjectId(ref), "account_id": account_id},
+                                                        session=session) if ObjectId.is_valid(ref) else None)
+                balance = _snapshot_cash(snap) if snap else None
+                if balance is None:
+                    raise AccountError("cash baseline has no verifiable source balance; reconcile its source snapshot")
+        events.append(LedgerEvent(_from_db(e["ts"]), e["kind"], e.get("symbol"), e.get("qty", 0.0),
+                                  e.get("cost_basis", 0.0), e.get("amount", 0.0), cash_balance=balance))
     execs = [Execution(_from_db(x["ts"]), x["symbol"], x["side"], x["qty"], x["price"], x.get("fees", 0.0))
              for x in db.executions.find({"account_id": account_id}, session=session)]
     symbols = {e.symbol for e in events if e.symbol} | {x.symbol for x in execs}
@@ -179,16 +194,34 @@ def _reconcile_snapshot(db: Database, snap: dict, now: dt.datetime, session, res
     return list(db.reconciliation_breaks.find({"snapshot_id": snap["_id"]}, session=session).sort("symbol", 1))
 
 
+def _resolve_caught_up(db: Database, snap: dict, breaks: list[dict], now: dt.datetime, session) -> None:
+    """A matching later observation resolves earlier pending source delays, including on backfill."""
+    still = {b["symbol"] for b in breaks if b["status"] in UNRESOLVED}
+    if _snapshot_cash(snap) is None:
+        still.add(CASH)
+    db.reconciliation_breaks.update_many(
+        {"account_id": snap["account_id"], "status": "pending", "symbol": {"$nin": sorted(still)},
+         "$or": [{"as_of": {"$lt": snap["as_of"]}},
+                 {"as_of": snap["as_of"], "snapshot_id": {"$lt": snap["_id"]}}]},
+        {"$set": {"status": "resolved", "updated_at": now,
+                  "resolution": {"type": "caught_up", "at": now, "snapshot_id": snap["_id"]}}}, session=session)
+
+
 def upload_snapshot(db: Database, account_id: str, *, as_of: dt.datetime | None, cash: float | None,
                     positions: list[dict], opening: bool, now: dt.datetime, retrieved_at: dt.datetime | None = None,
                     source: str | None = None, cash_as_of: dt.datetime | None = None,
-                    available_to_withdraw: float | None = None) -> dict:
+                    available_to_withdraw: float | None = None,
+                    unclassified_cash: list[dict] | None = None) -> dict:
     """Store a broker snapshot. ``as_of`` is the institution's timestamp (None when unknown);
     ``retrieved_at`` when it was pulled from the source (default: now). ``cash`` None = unknown core
     cash (never zero). ``available_to_withdraw`` is stored as reported, with its meaning; it is not cash."""
     retrieved = _utc(retrieved_at) if retrieved_at is not None else now
     inst = _utc(as_of) if as_of is not None else None
     effective = inst or retrieved
+    observations = [UnclassifiedCash.model_validate(p).model_dump(mode="json", exclude_none=True)
+                    for p in (unclassified_cash or [])]
+    if len({p.get("security_id") or p["symbol"] for p in observations}) != len(observations):
+        raise AccountError("each unclassified cash security_id may appear once per snapshot")
     if cash is not None:
         _finite("cash", cash)
     if available_to_withdraw is not None:
@@ -220,7 +253,7 @@ def upload_snapshot(db: Database, account_id: str, *, as_of: dt.datetime | None,
                     "amount": available_to_withdraw, "source": source,
                     "meaning": "cash available to withdraw as reported by the source; not core cash, settled cash "
                                "or buying power"},
-                "positions": positions, "opening": is_opening}
+                "positions": positions, "unclassified_cash": observations, "opening": is_opening}
         db.portfolio_snapshots.insert_one(snap, session=session)
         ref = str(snap["_id"])
         if is_opening:
@@ -238,16 +271,10 @@ def upload_snapshot(db: Database, account_id: str, *, as_of: dt.datetime | None,
                 held = ledger_state(db, account_id, effective, session).cash
                 db.ledger_events.insert_one({"account_id": account_id, "ts": effective, "kind": "cash_baseline",
                                              "symbol": None, "amount": cash - held, "ref": f"{ref}:{CASH}",
+                                             "cash_balance": cash,
                                              "reason": "first snapshot that reported core cash"}, session=session)
             breaks = _reconcile_snapshot(db, snap, now, session, resolved_by="none")
-            # A later snapshot that matches catches up earlier pending (feed-delayed) differences.
-            still = {b["symbol"] for b in breaks if b["status"] in UNRESOLVED} | ({CASH} if cash is None else set())
-            db.reconciliation_breaks.update_many(
-                {"account_id": account_id, "status": "pending", "symbol": {"$nin": sorted(still)},
-                 "as_of": {"$lte": effective}, "snapshot_id": {"$ne": snap["_id"]}},
-                {"$set": {"status": "resolved", "updated_at": now,
-                          "resolution": {"type": "caught_up", "at": now, "snapshot_id": snap["_id"]}}},
-                session=session)
+            _resolve_caught_up(db, snap, breaks, now, session)
         out.update(snapshot=snap, breaks=breaks)
 
     with db.client.start_session() as s:
@@ -283,6 +310,7 @@ def add_executions(db: Database, account_id: str, items: list[dict], *, now: dt.
         earliest = None
         for x in items:
             ts = _utc(x["ts"])
+            ts = ts.replace(microsecond=ts.microsecond // 1000 * 1000)
             Execution(ts, x["symbol"], x["side"], x["qty"], x["price"], x.get("fees", 0.0))  # validates
             if opening and ts <= _from_db(opening["as_of"]):
                 raise AccountError(f"execution at {ts.isoformat()} is not after the opening balance "
@@ -295,6 +323,11 @@ def add_executions(db: Database, account_id: str, items: list[dict], *, now: dt.
                 legacy and db.executions.find_one({"account_id": account_id, "exec_id": legacy, "fees": doc["fees"]},
                                                   session=session))
             if dup:
+                fields = ("symbol", "side", "qty", "price", "fees")
+                # BSON dates retain milliseconds, so exact replays must compare at stored precision.
+                if any(dup.get(k, 0.0) != doc[k] for k in fields) or _from_db(dup["ts"]) != ts:
+                    raise AccountError(f"execution {doc['exec_id']} already exists with different fill details; "
+                                       "review the broker correction instead of overwriting history")
                 out["duplicates"] += 1
                 continue
             db.executions.insert_one(doc, session=session)
@@ -364,6 +397,44 @@ def resolve_break(db: Database, break_id: str, *, kind: str, note: str, now: dt.
 
 # --- read models -------------------------------------------------------------------------
 
+def reconciliation_status(db: Database, account_id: str, snapshot: dict | None) -> dict:
+    """Compare at the source cutoff, never against fills that happened after the snapshot.
+
+    Quantity/cash breaks are historical ledger records. Basis differences are read-only diagnostics:
+    an aggregate broker basis is not permission to invent a lot adjustment or a transaction.
+    """
+    if snapshot is None:
+        return {"complete": False, "missing": ["broker snapshot"], "basis_differences": []}
+    state = ledger_state(db, account_id, _from_db(snapshot["as_of"]))
+    differences, missing = [], []
+    for p in snapshot["positions"]:
+        if abs(p["qty"]) <= QTY_TOL:
+            continue
+        if p.get("avg_cost") is None:
+            missing.append(f"reported cost basis for {p['symbol']}")
+            continue
+        held = state.open_positions().get(p["symbol"])
+        expected = held.basis if held else 0.0
+        reported = p["qty"] * p["avg_cost"]
+        if abs(expected - reported) > 0.005:
+            differences.append({"symbol": p["symbol"], "ledger_cost_basis": expected,
+                                "reported_cost_basis": reported, "diff": reported - expected})
+    breaks = db.reconciliation_breaks.count_documents(
+        {"account_id": account_id, "status": {"$in": list(UNRESOLVED)}})
+    if breaks:
+        missing.append("unresolved quantity or cash differences (including pending feed updates)")
+    if differences:
+        missing.append("cost basis reconciliation")
+    if _snapshot_cash(snapshot) is None:
+        missing.append("identified CORE cash")
+    if snapshot.get("unclassified_cash"):
+        missing.append("cash classification")
+    return {"complete": not missing, "snapshot_id": str(snapshot["_id"]), "as_of": snapshot["as_of"],
+            "time_basis": snapshot.get("time_basis", "institution"), "missing": missing,
+            "basis_differences": differences,
+            "scope": "ledger versus broker snapshot at its effective cutoff; not lot-level or buying-power verification"}
+
+
 def _last_close(db: Database, symbol: str, now: dt.datetime) -> tuple[float, dt.date] | None:
     """Latest raw close, restated for splits effective by ``now`` (the ledger applies a split at the
     ex-date open, possibly before the first post-split close is stored)."""
@@ -395,7 +466,7 @@ def holdings(db: Database, account_id: str, now: dt.datetime) -> dict:
     closed = [{"symbol": s, "realized": h.realized, "fees": h.fees} for s, h in sorted(st.holdings.items())
               if abs(h.qty) <= QTY_TOL and (h.realized or h.fees)]
     unmarked = [r["symbol"] for r in rows if r["mark"] is None]
-    latest = db.portfolio_snapshots.find_one({"account_id": account_id}, sort=[("as_of", -1)])
+    latest = db.portfolio_snapshots.find_one({"account_id": account_id}, sort=[("as_of", -1), ("_id", -1)])
     open_breaks = db.reconciliation_breaks.count_documents({"account_id": account_id, "status": "open"})
     pending_breaks = db.reconciliation_breaks.count_documents({"account_id": account_id, "status": "pending"})
     # Cash: known from the ledger only once some snapshot reported it, and current only if the latest
@@ -421,6 +492,10 @@ def holdings(db: Database, account_id: str, now: dt.datetime) -> dict:
         "account_id": account_id, "as_of": now, "cash": cash, "cash_status": cash_status,
         "last_reported_cash": last_reported, "available_to_withdraw": atw,
         "positions": rows, "closed": closed,
+        "positions_basis": "transaction ledger; see reported_snapshot for broker observations",
+        "reported_snapshot": None if latest is None else {
+            "id": str(latest["_id"]), **{k: v for k, v in latest.items() if k != "_id"}},
+        "reconciliation": reconciliation_status(db, account_id, latest),
         "long_market_value": long_mv, "short_market_value": short_mv, "positions_value": positions_value,
         "equity": cash + positions_value if cash is not None and positions_value is not None else None,
         "valuation": {"complete": not missing, "missing": missing},

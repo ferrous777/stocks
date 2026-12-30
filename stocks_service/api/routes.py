@@ -8,9 +8,10 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Path, Query, Request, status
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from .. import ingestion
+from ..accounts.schemas import UnclassifiedCash, source_timestamp
 from ..ingestion import load_splits
 from ..models import GROUP_PATTERN, SYMBOL_PATTERN, GroupIn, SymbolIn, SymbolPatch
 from ..price_basis import to_split_adjusted
@@ -385,7 +386,9 @@ class SnapshotPosition(BaseModel):
     qty: float = Field(description="shares; negative for a short position")
     avg_cost: float | None = Field(default=None, gt=0, description="average cost per share (required for the opening snapshot)")
     institution_price: float | None = Field(default=None, gt=0, description="price the source valued it at (stored, not used for marks)")
-    institution_price_as_of: dt.datetime | None = Field(default=None, description="when that price applied; null if unknown")
+    institution_price_as_of: str | None = Field(default=None, description="source ISO date or aware timestamp, unchanged")
+
+    _source_time = field_validator("institution_price_as_of")(source_timestamp)
     institution_value: float | None = Field(default=None, description="value the source reported (stored as is)")
 
 
@@ -400,12 +403,15 @@ class SnapshotIn(BaseModel):
     available_to_withdraw: float | None = Field(default=None, description="cash available to withdraw as reported "
                                                 "(e.g. Plaid balances.available); stored separately, not used as cash")
     positions: list[SnapshotPosition] = Field(default_factory=list)
+    unclassified_cash: list[UnclassifiedCash] = Field(default_factory=list,
+        description="Source-labelled cash/currency rows without verified CORE identity; evidence only, never buying power")
     opening: bool = Field(default=False, description="treat as the opening balance (only for an account with no history)")
 
     def service_kwargs(self) -> dict:
         return {"as_of": self.as_of, "cash": self.cash, "opening": self.opening, "retrieved_at": self.retrieved_at,
                 "source": self.source, "cash_as_of": self.cash_as_of, "available_to_withdraw": self.available_to_withdraw,
-                "positions": [p.model_dump(exclude_none=True) for p in self.positions]}
+                "positions": [p.model_dump(exclude_none=True) for p in self.positions],
+                "unclassified_cash": [p.model_dump(exclude_none=True) for p in self.unclassified_cash]}
 
 
 class ExecutionIn(BaseModel):

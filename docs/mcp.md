@@ -40,6 +40,8 @@ Example: `{"agent_id": "chatgpt", "model_id": "unknown", "prompt_version": "v1"}
 | `list_orders` | Paper orders and their status. |
 | `list_transactions` | Fills and ledger entries of any account, newest first, paged with `cursor`. |
 | `upload_holdings` | Applied immediately, with no confirmation. Uploads a real account's `positions[{symbol, qty, avg_cost?, institution_price?, institution_price_as_of?, institution_value?}]`, plus whatever the source actually provides: `cash` (core cash only; omit if unknown, which is never treated as zero), `available_to_withdraw`, `as_of` (the institution's timestamp; omit if unknown), `retrieved_at`, `source`, and `account_name` to create the account. See *Uploading from Plaid* below. |
+| `get_reconciliation` | Read a real account's reported snapshot and all its breaks, including pending and resolved. Pass the upload's `snapshot_id` for exact readback; otherwise returns the latest effective snapshot. Includes basis differences, missing cash classification and an explicit `reconciliation.complete` flag. |
+| `import_broker_executions` | Record confirmed historical fills in an existing real account, never place an order. Requires `executions[{exec_id, symbol, side, qty, price, fees, ts, source}]` (1–500 records). IDs deduplicate; conflicting fill details fail atomically. `ts` requires an actual execution time and timezone. Paper accounts and fills already included in the opening snapshot are refused. |
 | `place_paper_order` | DAY limit order for the next session from an outlook row. Needs `idempotency_key` and `rationale`. Rejected after `placeable_until`, above the risk limits, or when the symbol already has an open order or position. |
 | `cancel_order` | Cancel an open order before its session opens. |
 | `get_recommendation` | Why one ticker/side has its rating: blended predicted reward per horizon, conviction, the features that moved it most (with their effect), the learner's proof status, and how this ticker's recent recommendations actually scored. |
@@ -97,7 +99,7 @@ The agent stays **shadow-only**: it never affects real-account output. That hold
 | an institution timestamp, if Plaid gives one | `as_of` | Omit it if unknown. Reconciliation then uses `retrieved_at`. |
 
 How the service handles these uploads:
-- **Unknown cash.** While cash is unknown, holdings are still reconciled and valued, but equity is reported as incomplete (`valuation.missing`). An earlier cash figure is shown as `last_reported_cash` (historical), never as current cash. The first upload that does report core cash establishes it.
+- **Unknown cash.** While cash is unknown, holdings are still reconciled and valued, but equity is reported as incomplete (`valuation.missing`). An earlier cash figure is shown as `last_reported_cash` (historical), never as current cash. The first upload that does report core cash establishes an absolute balance at that cutoff. Backfilled earlier fills cannot subtract from that observed balance a second time. Legacy baseline deltas recover the absolute balance from their original source snapshot without rewriting history; missing source evidence fails explicitly.
 - **Delayed trades.** A recorded fill from the last few days that Plaid has not reflected yet makes the difference `pending`, not `open`. It resolves itself once a later upload includes the trade.
 
 ## The rating (learner)
@@ -121,3 +123,46 @@ Every outlook row carries a `rating` from the recommendation learner (`stocks_se
   - `insufficient` before it has learned from enough outcomes.
 - **Evidence grade.** The row's `grade` field is unchanged. Paper order rules use it, not the rating.
 
+
+### Verifying a broker sync
+
+A successful `upload_holdings` means the snapshot was stored, **not** that the transaction ledger
+matches it. `get_account.positions` continues to show the ledger, marked at the latest available
+close. `reported_snapshot` retains the broker's positions, average basis, institution values, source
+and timestamps independently. `reconciliation.complete` requires known CORE cash, no unclassified
+cash observations, no unresolved quantity/cash breaks (including pending breaks anywhere in account
+history), and matching reported total basis at the snapshot's effective cutoff. Missing reported
+basis is explicitly incomplete. Later fills are not compared with an earlier snapshot. This is
+aggregate reconciliation, not tax-lot verification or verified buying power. `valuation.complete`
+still describes whether the **ledger** can be valued; it does not establish reconciliation.
+
+For exact upload verification call `get_reconciliation(account_id, snapshot_id)` using the returned
+ID. A snapshot ID from another account is refused. Preserve discrepancies; never replace the ledger
+with the snapshot or invent executions to close breaks.
+
+If a source labels a row as cash/currency but its CORE identity is not established, preserve it in
+`unclassified_cash` on `upload_holdings` (also supported by the REST snapshot endpoint):
+`[{security_id, instrument_type: "cash" | "currency", institution_value, symbol?, quantity?, currency?,
+institution_price_as_of?}]`. All values must come from the source. This field is evidence only and
+contributes nothing to ledger cash, positions, equity or buying power. It does not waive security
+coverage or opening-basis requirements; do not put unidentified securities here. Such a snapshot
+remains incomplete for reconciliation. Once classification is verified, send a new complete snapshot
+with identified CORE cash and omit the resolved observations. The original snapshot is retained.
+
+Clients caching the older upload schema can send an explicit Plaid `CUR:ISO` currency row in
+`positions` with its reported quantity, `institution_value`, optional institution price/date and no
+`avg_cost`. With `source="plaid"`, the server separates that row into `unclassified_cash`; it never
+becomes a security or known CORE cash. This compatibility form leaves the unavailable source
+security ID absent. New clients should use `unclassified_cash` to preserve the actual security ID.
+Other securities still require normal position validation; arbitrary unknown symbols are refused.
+Institution price dates remain date-only strings when that is what the source supplied. An explicit
+timezone-aware timestamp retains its original offset and precision; no market-close time is inferred.
+
+Use `import_broker_executions` only for complete, confirmed broker fills. Required fees cannot be
+assumed zero. Replaying an identical broker ID is safe; changing its symbol, direction, quantity,
+price, fees or timestamp fails the entire batch and preserves history. Importing valid fills
+reconciles later snapshots through the existing transactional ledger service; read back the returned
+holdings and reconciliation state. Price-only notices, vesting records, inferred quantity changes and
+dividends are not fills. A reinvestment also needs its separately evidenced distribution reconciled;
+this tool does not create that cash event. Missing records and broker corrections remain explicit
+blockers requiring source evidence. All tool calls use the existing authentication and identity audit.
