@@ -99,7 +99,7 @@ The agent stays **shadow-only**: it never affects real-account output. That hold
 | an institution timestamp, if Plaid gives one | `as_of` | Omit it if unknown. Reconciliation then uses `retrieved_at`. |
 
 How the service handles these uploads:
-- **Unknown cash.** While cash is unknown, holdings are still reconciled and valued, but equity is reported as incomplete (`valuation.missing`). An earlier cash figure is shown as `last_reported_cash` (historical), never as current cash. The first upload that does report core cash establishes it.
+- **Unknown cash.** While cash is unknown, holdings are still reconciled and valued, but equity is reported as incomplete (`valuation.missing`). An earlier cash figure is shown as `last_reported_cash` (historical), never as current cash. The first upload that does report core cash establishes an absolute balance at that cutoff. Backfilled earlier fills cannot subtract from that observed balance a second time. Legacy baseline deltas recover the absolute balance from their original source snapshot without rewriting history; missing source evidence fails explicitly.
 - **Delayed trades.** A recorded fill from the last few days that Plaid has not reflected yet makes the difference `pending`, not `open`. It resolves itself once a later upload includes the trade.
 
 ## The rating (learner)

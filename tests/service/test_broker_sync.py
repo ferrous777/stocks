@@ -169,3 +169,87 @@ def test_cash_observations_do_not_waive_opening_basis_or_allow_duplicate_rows(db
                          unclassified_cash=[OBSERVATION, OBSERVATION])
         assert err and "once per snapshot" in msg
         assert db.portfolio_snapshots.count_documents({}) == 0 and db.accounts.count_documents({}) == 0
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("fill_time", ["2024-06-04T15:00:00Z", "2024-06-05T21:00:00Z"])
+def test_first_known_cash_is_invariant_to_late_execution_import(db, monkeypatch, legacy, fill_time):
+    monkeypatch.setattr("stocks_service.mcp_server._now", lambda: NOW)
+    monkeypatch.setattr(service, "_last_close", lambda *args: (100.0, dt.date(2024, 6, 5)))
+    results = []
+    with _client(db) as c:
+        for aid, import_first in [("early", True), ("late", False)]:
+            _, err = _call(c, "upload_holdings", **IDENT,
+                          **{**{k: v for k, v in OPENING.items() if k != "cash"}, "account_id": aid})
+            assert not err
+            fill = {**FILL, "qty": 1, "fees": 0, "ts": fill_time}
+            if import_first:
+                _, err = _call(c, "import_broker_executions", **IDENT, account_id=aid, executions=[fill])
+                assert not err
+            _, err = _call(c, "upload_holdings", **IDENT, account_id=aid, as_of="2024-06-05T21:00:00Z",
+                          cash=900, positions=[dict(symbol="SPY", qty=2, avg_cost=100)])
+            assert not err
+            if legacy:
+                db.ledger_events.update_many({"account_id": aid, "kind": "cash_baseline"},
+                                             {"$unset": {"cash_balance": ""}})
+            baseline = db.ledger_events.find_one({"account_id": aid, "kind": "cash_baseline"})
+            if not import_first:
+                _, err = _call(c, "import_broker_executions", **IDENT, account_id=aid, executions=[fill])
+                assert not err
+            h, err = _call(c, "get_account", **IDENT, account_id=aid)
+            assert not err and h["reconciliation"]["complete"]
+            assert h["cash"] == 900 and h["equity"] == 1100
+            assert h["open_breaks"] == h["pending_breaks"] == 0
+            assert db.ledger_events.find_one({"_id": baseline["_id"]}) == baseline
+            results.append((h["cash"], h["equity"], h["positions"]))
+            # A later fill still reduces cash; the anchor must not swallow future flows.
+            out, err = _call(c, "import_broker_executions", **IDENT, account_id=aid,
+                            executions=[{**fill, "exec_id": "later", "ts": "2024-06-06T15:00:00Z"}])
+            assert not err and out["holdings"]["cash"] == 800
+        assert results[0] == results[1]
+
+
+def test_opening_guard_uses_bson_precision_and_rolls_back_batch(db, monkeypatch):
+    monkeypatch.setattr("stocks_service.mcp_server._now", lambda: NOW)
+    stamp = "2024-06-03T21:00:00.123456Z"
+    with _client(db) as c:
+        _, err = _call(c, "upload_holdings", **IDENT, **{**OPENING, "as_of": stamp})
+        assert not err
+        version = db.accounts.find_one({"_id": "broker"})["ledger_version"]
+        accepted = {**FILL, "ts": "2024-06-03T21:00:00.124000Z"}
+        msg, err = _call(c, "import_broker_executions", **IDENT, account_id="broker",
+                        executions=[accepted, {**FILL, "exec_id": "opening-fill", "ts": stamp}])
+        assert err and "opening balance" in msg
+        assert db.executions.count_documents({}) == 0
+        assert db.accounts.find_one({"_id": "broker"})["ledger_version"] == version
+        out, err = _call(c, "import_broker_executions", **IDENT, account_id="broker", executions=[accepted])
+        assert not err and out["inserted"] == 1
+
+
+def test_backfill_resolves_feed_delays_in_snapshot_cutoff_order(db, monkeypatch):
+    monkeypatch.setattr("stocks_service.mcp_server._now", lambda: NOW)
+    with _client(db) as c:
+        for aid, import_first in [("early", True), ("late", False)]:
+            _, err = _call(c, "upload_holdings", **IDENT, **{**OPENING, "account_id": aid})
+            assert not err
+            if import_first:
+                _, err = _call(c, "import_broker_executions", **IDENT, account_id=aid, executions=[FILL])
+                assert not err
+            snapshots = [("2024-06-04T21:00:00Z", 1000, 1), ("2024-06-05T21:00:00Z", 799.5, 3)]
+            # The backfill must use cutoff order, not Mongo insertion order.
+            for stamp, cash, qty in (snapshots if import_first else reversed(snapshots)):
+                _, err = _call(c, "upload_holdings", **IDENT, account_id=aid, as_of=stamp, cash=cash,
+                              positions=[dict(symbol="SPY", qty=qty, avg_cost=100)])
+                assert not err
+            if not import_first:
+                _, err = _call(c, "import_broker_executions", **IDENT, account_id=aid, executions=[FILL])
+                assert not err
+            h, err = _call(c, "get_account", **IDENT, account_id=aid)
+            assert not err and h["reconciliation"]["complete"]
+            assert h["cash"] == 799.5 and h["positions"][0]["qty"] == 3
+            assert h["open_breaks"] == h["pending_breaks"] == 0
+            lag = db.portfolio_snapshots.find_one({"account_id": aid,
+                "as_of": dt.datetime(2024, 6, 4, 21, tzinfo=dt.timezone.utc)})
+            breaks = list(db.reconciliation_breaks.find({"snapshot_id": lag["_id"]}))
+            assert len(breaks) == 2
+            assert all(b["status"] == "resolved" and b["resolution"]["type"] == "caught_up" for b in breaks)

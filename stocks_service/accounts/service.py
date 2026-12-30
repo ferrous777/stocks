@@ -70,8 +70,9 @@ def _reconcile_after(db: Database, account_id: str, ts: dt.datetime, now: dt.dat
     """Re-reconcile every non-opening snapshot at or after ``ts`` (history before them changed)."""
     n = 0
     for snap in db.portfolio_snapshots.find({"account_id": account_id, "opening": False, "as_of": {"$gte": ts}},
-                                            session=session):
-        _reconcile_snapshot(db, snap, now, session, resolved_by=resolved_by)
+                                            session=session).sort([("as_of", 1), ("_id", 1)]):
+        breaks = _reconcile_snapshot(db, snap, now, session, resolved_by=resolved_by)
+        _resolve_caught_up(db, snap, breaks, now, session)
         n += 1
     return n
 
@@ -99,9 +100,22 @@ def create_account(db: Database, *, account_id: str, name: str, now: dt.datetime
 # --- history -----------------------------------------------------------------------------
 
 def _history(db: Database, account_id: str, session=None):
-    events = [LedgerEvent(_from_db(e["ts"]), e["kind"], e.get("symbol"), e.get("qty", 0.0), e.get("cost_basis", 0.0),
-                          e.get("amount", 0.0))
-              for e in db.ledger_events.find({"account_id": account_id}, session=session)]
+    events = []
+    for e in db.ledger_events.find({"account_id": account_id}, session=session):
+        balance = None
+        if e["kind"] == "cash_baseline":
+            balance = e.get("cash_balance")
+            if balance is None:
+                # Older baselines stored a derived delta. Recover the absolute observation from
+                # their immutable source snapshot rather than changing historical records.
+                ref = e.get("ref", "").removesuffix(f":{CASH}")
+                snap = (db.portfolio_snapshots.find_one({"_id": ObjectId(ref), "account_id": account_id},
+                                                        session=session) if ObjectId.is_valid(ref) else None)
+                balance = _snapshot_cash(snap) if snap else None
+                if balance is None:
+                    raise AccountError("cash baseline has no verifiable source balance; reconcile its source snapshot")
+        events.append(LedgerEvent(_from_db(e["ts"]), e["kind"], e.get("symbol"), e.get("qty", 0.0),
+                                  e.get("cost_basis", 0.0), e.get("amount", 0.0), cash_balance=balance))
     execs = [Execution(_from_db(x["ts"]), x["symbol"], x["side"], x["qty"], x["price"], x.get("fees", 0.0))
              for x in db.executions.find({"account_id": account_id}, session=session)]
     symbols = {e.symbol for e in events if e.symbol} | {x.symbol for x in execs}
@@ -180,6 +194,19 @@ def _reconcile_snapshot(db: Database, snap: dict, now: dt.datetime, session, res
     return list(db.reconciliation_breaks.find({"snapshot_id": snap["_id"]}, session=session).sort("symbol", 1))
 
 
+def _resolve_caught_up(db: Database, snap: dict, breaks: list[dict], now: dt.datetime, session) -> None:
+    """A matching later observation resolves earlier pending source delays, including on backfill."""
+    still = {b["symbol"] for b in breaks if b["status"] in UNRESOLVED}
+    if _snapshot_cash(snap) is None:
+        still.add(CASH)
+    db.reconciliation_breaks.update_many(
+        {"account_id": snap["account_id"], "status": "pending", "symbol": {"$nin": sorted(still)},
+         "$or": [{"as_of": {"$lt": snap["as_of"]}},
+                 {"as_of": snap["as_of"], "snapshot_id": {"$lt": snap["_id"]}}]},
+        {"$set": {"status": "resolved", "updated_at": now,
+                  "resolution": {"type": "caught_up", "at": now, "snapshot_id": snap["_id"]}}}, session=session)
+
+
 def upload_snapshot(db: Database, account_id: str, *, as_of: dt.datetime | None, cash: float | None,
                     positions: list[dict], opening: bool, now: dt.datetime, retrieved_at: dt.datetime | None = None,
                     source: str | None = None, cash_as_of: dt.datetime | None = None,
@@ -244,16 +271,10 @@ def upload_snapshot(db: Database, account_id: str, *, as_of: dt.datetime | None,
                 held = ledger_state(db, account_id, effective, session).cash
                 db.ledger_events.insert_one({"account_id": account_id, "ts": effective, "kind": "cash_baseline",
                                              "symbol": None, "amount": cash - held, "ref": f"{ref}:{CASH}",
+                                             "cash_balance": cash,
                                              "reason": "first snapshot that reported core cash"}, session=session)
             breaks = _reconcile_snapshot(db, snap, now, session, resolved_by="none")
-            # A later snapshot that matches catches up earlier pending (feed-delayed) differences.
-            still = {b["symbol"] for b in breaks if b["status"] in UNRESOLVED} | ({CASH} if cash is None else set())
-            db.reconciliation_breaks.update_many(
-                {"account_id": account_id, "status": "pending", "symbol": {"$nin": sorted(still)},
-                 "as_of": {"$lte": effective}, "snapshot_id": {"$ne": snap["_id"]}},
-                {"$set": {"status": "resolved", "updated_at": now,
-                          "resolution": {"type": "caught_up", "at": now, "snapshot_id": snap["_id"]}}},
-                session=session)
+            _resolve_caught_up(db, snap, breaks, now, session)
         out.update(snapshot=snap, breaks=breaks)
 
     with db.client.start_session() as s:
@@ -289,6 +310,7 @@ def add_executions(db: Database, account_id: str, items: list[dict], *, now: dt.
         earliest = None
         for x in items:
             ts = _utc(x["ts"])
+            ts = ts.replace(microsecond=ts.microsecond // 1000 * 1000)
             Execution(ts, x["symbol"], x["side"], x["qty"], x["price"], x.get("fees", 0.0))  # validates
             if opening and ts <= _from_db(opening["as_of"]):
                 raise AccountError(f"execution at {ts.isoformat()} is not after the opening balance "
@@ -303,8 +325,7 @@ def add_executions(db: Database, account_id: str, items: list[dict], *, now: dt.
             if dup:
                 fields = ("symbol", "side", "qty", "price", "fees")
                 # BSON dates retain milliseconds, so exact replays must compare at stored precision.
-                stored_ts = ts.replace(microsecond=ts.microsecond // 1000 * 1000)
-                if any(dup.get(k, 0.0) != doc[k] for k in fields) or _from_db(dup["ts"]) != stored_ts:
+                if any(dup.get(k, 0.0) != doc[k] for k in fields) or _from_db(dup["ts"]) != ts:
                     raise AccountError(f"execution {doc['exec_id']} already exists with different fill details; "
                                        "review the broker correction instead of overwriting history")
                 out["duplicates"] += 1
