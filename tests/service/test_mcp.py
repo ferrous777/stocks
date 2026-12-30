@@ -411,7 +411,7 @@ def test_plaid_style_upload_with_unknown_cash_and_mixed_timestamps(db, world, mo
         assert h["available_to_withdraw"]["amount"] == 1234.56 and "not core cash" in h["available_to_withdraw"]["meaning"]
     snap = db.portfolio_snapshots.find_one({"account_id": "fidelity"})
     nvda, spy = snap["positions"]
-    assert nvda["institution_price_as_of"].isoformat().startswith("2025-06-02") and "institution_price_as_of" not in spy
+    assert nvda["institution_price_as_of"] == "2025-06-02" and "institution_price_as_of" not in spy
     assert snap["cash"] is None and snap["institution_as_of"] is None
     assert not db.ledger_events.find_one({"account_id": "fidelity", "symbol": None})   # no invented cash entry
 

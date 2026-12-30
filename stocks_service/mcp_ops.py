@@ -22,7 +22,7 @@ from pymongo.database import Database
 
 from . import ingestion, sessions
 from .models import SYMBOL_PATTERN, AssetClass
-from .accounts.schemas import BrokerExecution, UnclassifiedCash
+from .accounts.schemas import BrokerExecution, UnclassifiedCash, source_timestamp
 
 UTC = dt.timezone.utc
 CONFIRM_TTL = dt.timedelta(minutes=15)
@@ -281,7 +281,7 @@ def _clean_positions(positions: list[dict]) -> list[dict]:
                "avg_cost": _num(f"{sym}: avg_cost", p.get("avg_cost"), positive=True)}
         price = _num(f"{sym}: institution_price", p.get("institution_price"), positive=True)
         value = _num(f"{sym}: institution_value", p.get("institution_value"))
-        when = _opt_time(p.get("institution_price_as_of"))
+        when = source_timestamp(p.get("institution_price_as_of"))
         row.update({k: v for k, v in (("institution_price", price), ("institution_value", value),
                                       ("institution_price_as_of", when)) if v is not None})
         out.append(row)
@@ -304,10 +304,23 @@ def apply_holdings(db: Database, account_id: str, *, positions: list[dict], now:
             raise OpError(f"{name} is in the future")
     cash = _num("cash", cash)
     atw = _num("available_to_withdraw", available_to_withdraw)
-    pos = _clean_positions(positions)
+    # Compatibility with clients still advertising the earlier upload schema. A Plaid
+    # CUR:ISO source row is evidence of currency, never proof of CORE cash or a security.
+    securities, legacy_cash = [], []
+    for p in positions:
+        if source == "plaid" and re.fullmatch(r"CUR:[A-Z]{3}", p["symbol"]):
+            if p.get("avg_cost") is not None or p.get("institution_value") is None:
+                raise OpError("CUR:ISO observations require institution_value and must not have avg_cost")
+            legacy_cash.append({"instrument_type": "currency", "symbol": p["symbol"],
+                                "currency": p["symbol"][4:], "quantity": p["qty"],
+                                **{k: p[k] for k in ("institution_price", "institution_price_as_of", "institution_value")
+                                   if p.get(k) is not None}})
+        else:
+            securities.append(p)
+    pos = _clean_positions(securities)
     observations = [UnclassifiedCash.model_validate(p).model_dump(mode="json", exclude_none=True)
-                    for p in (unclassified_cash or [])]
-    if len({p["security_id"] for p in observations}) != len(observations):
+                    for p in [*(unclassified_cash or []), *legacy_cash]]
+    if len({p.get("security_id") or p["symbol"] for p in observations}) != len(observations):
         raise OpError("each unclassified cash security_id may appear once per snapshot")
     if len({p["symbol"] for p in pos}) != len(pos):
         raise OpError("each symbol may appear once (add up the lots)")

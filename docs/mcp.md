@@ -149,6 +149,15 @@ coverage or opening-basis requirements; do not put unidentified securities here.
 remains incomplete for reconciliation. Once classification is verified, send a new complete snapshot
 with identified CORE cash and omit the resolved observations. The original snapshot is retained.
 
+Clients caching the older upload schema can send an explicit Plaid `CUR:ISO` currency row in
+`positions` with its reported quantity, `institution_value`, optional institution price/date and no
+`avg_cost`. With `source="plaid"`, the server separates that row into `unclassified_cash`; it never
+becomes a security or known CORE cash. This compatibility form leaves the unavailable source
+security ID absent. New clients should use `unclassified_cash` to preserve the actual security ID.
+Other securities still require normal position validation; arbitrary unknown symbols are refused.
+Institution price dates remain date-only strings when that is what the source supplied. An explicit
+timezone-aware timestamp retains its original offset and precision; no market-close time is inferred.
+
 Use `import_broker_executions` only for complete, confirmed broker fills. Required fees cannot be
 assumed zero. Replaying an identical broker ID is safe; changing its symbol, direction, quantity,
 price, fees or timestamp fails the entire batch and preserves history. Importing valid fills

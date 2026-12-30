@@ -16,6 +16,44 @@ OPENING = dict(account_id="broker", account_name="Brokerage", as_of="2024-06-03T
                cash=1000, positions=[dict(symbol="SPY", qty=1, avg_cost=100)])
 OBSERVATION = dict(security_id="source-currency-row", instrument_type="currency", symbol="CUR:USD",
                    quantity=123.45, institution_value=123.45, currency="USD", institution_price_as_of="2024-06-03")
+LEGACY_CURRENCY = dict(symbol="CUR:USD", qty=123.45, institution_price=1,
+                       institution_value=123.45, institution_price_as_of="2024-06-03")
+
+
+def test_cached_upload_schema_preserves_plaid_currency_without_promoting_it(db, monkeypatch):
+    monkeypatch.setattr("stocks_service.mcp_server._now", lambda: NOW)
+    with _client(db) as c:
+        out, err = _call(c, "upload_holdings", **IDENT,
+                        **{k: v for k, v in OPENING.items() if k not in ("cash", "positions")},
+                        positions=[*OPENING["positions"], LEGACY_CURRENCY], source="plaid",
+                        available_to_withdraw=123.45)
+        assert not err
+        h = out["holdings"]
+        assert h["cash"] is None and h["equity"] is None and h["cash_status"] == "unknown"
+        assert h["available_to_withdraw"]["amount"] == 123.45
+        assert h["reported_snapshot"]["unclassified_cash"] == [{
+            "instrument_type": "currency", "symbol": "CUR:USD", "currency": "USD", "quantity": 123.45,
+            "institution_price": 1.0, "institution_value": 123.45, "institution_price_as_of": "2024-06-03"}]
+        assert not h["reconciliation"]["complete"]
+        assert [p["symbol"] for p in h["positions"]] == ["SPY"]
+        assert db.ledger_events.count_documents({"symbol": None}) == 0
+        assert db.executions.count_documents({}) == 0
+
+
+@pytest.mark.parametrize("change", [{"institution_value": None}, {"avg_cost": 1}, {"symbol": "NOT:CASH"}])
+def test_cached_schema_currency_requires_explicit_source_values(db, change):
+    with _client(db) as c:
+        _, err = _call(c, "upload_holdings", **IDENT, **{k: v for k, v in OPENING.items() if k != "positions"},
+                       positions=[{**LEGACY_CURRENCY, **change}], source="plaid")
+        assert err
+        assert db.accounts.count_documents({}) == 0 and db.portfolio_snapshots.count_documents({}) == 0
+
+
+def test_cash_observation_needs_source_identity_or_explicit_currency():
+    for row in [{"instrument_type": "cash", "institution_value": 10},
+                {"instrument_type": "currency", "symbol": "CUR:USD", "currency": "EUR", "institution_value": 10}]:
+        with pytest.raises(ValueError):
+            UnclassifiedCash.model_validate(row)
 
 
 def test_snapshot_readback_then_confirmed_import_is_idempotent_and_audited(db, monkeypatch):
@@ -131,6 +169,18 @@ def test_unclassified_cash_cannot_hide_unsupported_securities_or_invent_basis(ch
 def test_cash_observation_preserves_source_timestamp_precision(stamp):
     row = UnclassifiedCash.model_validate({**OBSERVATION, "institution_price_as_of": stamp})
     assert row.model_dump()["institution_price_as_of"] == stamp
+
+
+@pytest.mark.parametrize("stamp", ["2024-06-03", "2024-06-03T17:00:00-07:00"])
+def test_position_price_date_is_not_promoted_to_an_invented_time(db, stamp):
+    with _client(db) as c:
+        out, err = _call(c, "upload_holdings", **IDENT,
+                        **{**OPENING, "positions": [{**OPENING["positions"][0], "institution_price_as_of": stamp}]})
+        assert not err and out["holdings"]["reported_snapshot"]["positions"][0]["institution_price_as_of"] == stamp
+        response = c.post("/api/v1/accounts/broker/snapshots", headers={"X-API-Key": "k"}, json={
+            "positions": [{**OPENING["positions"][0], "institution_price_as_of": stamp}], "source": "plaid"})
+        assert response.status_code == 201
+        assert response.json()["snapshot"]["positions"][0]["institution_price_as_of"] == stamp
 
 
 def test_import_refuses_paper_preopening_future_and_cross_account_snapshot(db, monkeypatch):

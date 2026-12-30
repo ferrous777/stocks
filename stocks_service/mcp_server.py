@@ -610,6 +610,8 @@ def build_mcp(get_db, get_fetcher=None, get_settings=None) -> FastMCP:
           Evidence only: never counted as cash, a security position, equity or buying power. Do not use it for
           securities missing basis. Include every supported security in positions; an upload with these
           observations remains incomplete for reconciliation until classification is verified.
+          Older clients may send Plaid CUR:ISO currency rows in positions with institution_value and no
+          avg_cost; these are separated into observations, never promoted to CORE cash or securities.
         - account_name: needed only to create a new account.
         The first upload is the opening balance. Later uploads are reconciled with the records: differences are
         flagged as breaks to explain (never trades); a difference explained by fills recorded in the last few

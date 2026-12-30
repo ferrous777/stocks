@@ -220,7 +220,7 @@ def upload_snapshot(db: Database, account_id: str, *, as_of: dt.datetime | None,
     effective = inst or retrieved
     observations = [UnclassifiedCash.model_validate(p).model_dump(mode="json", exclude_none=True)
                     for p in (unclassified_cash or [])]
-    if len({p["security_id"] for p in observations}) != len(observations):
+    if len({p.get("security_id") or p["symbol"] for p in observations}) != len(observations):
         raise AccountError("each unclassified cash security_id may appear once per snapshot")
     if cash is not None:
         _finite("cash", cash)
